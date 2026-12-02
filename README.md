@@ -27,7 +27,7 @@ podman run --rm -it --init -v "$PWD":/work --security-opt label=disable \
 注意几点：
 
 - 容器只看得到当前目录（挂载在 `/work`）。录播、`.lrc`、`.srt` 和字体目录都要放在当前目录下，路径里不能有 `../`。
-- 网易云 Cookie 用 `-e LYRICBRIDGE_COOKIE_NETEASE` 传进去。没有 Cookie 也能用，详见下文。
+- 网易云 Cookie 是可选的，用 `-e LYRICBRIDGE_COOKIE_NETEASE` 传进去，见下文「网易云 Cookie」一节。
 - 镜像里已经内置 INA、Demucs、Whisper 三个模型，运行时不会下载，也不会往宿主机写缓存。
 
 想省掉长长的 `podman run`，可以在 shell 里加一个 alias：
@@ -73,7 +73,21 @@ INA 的结果缓存在 `<输出目录>/.songcut/labels.json`，改了合并参�
 
 歌词按曲目 ID 用 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 下载。网易云没有带时间轴的歌词时，依次去 [LRCLIB](https://lrclib.net) 和 QQ 音乐找。来源顺序可以用 `--sources` 调整。
 
-> LyricBridge 的网易云搜索需要登录 Cookie（`LYRICBRIDGE_COOKIE_NETEASE`）。没有 Cookie 时，songcut 改用网易云的公开搜索接口，有些版权受限的歌会搜不到。
+> LyricBridge 的网易云搜索需要登录 Cookie。没有 Cookie 时，songcut 会改用网易云的公开搜索接口，一般也够用。有些歌（比如周杰伦的）因为版权原因，网易云登录后也搜不到。这时歌词通常会从 LRCLIB 或 QQ 音乐找到；也可以用 `songcut lyrics --netease-id` 直接指定曲目 ID。
+
+#### 网易云 Cookie
+
+1. 在浏览器里登录 https://music.163.com 。
+2. 按 F12 打开开发者工具，进入 Application（Firefox 是「存储」），依次展开 Cookies → `https://music.163.com`，复制 `MUSIC_U` 的值。
+3. 存进一个只有自己能读的文件里，**不要**放在会被提交或打包的目录。然后用 `-e` 传给容器：
+
+```sh
+LYRICBRIDGE_COOKIE_NETEASE="$(cat ~/.config/songcut/netease.cookie)" \
+  podman run --rm -it --init -e LYRICBRIDGE_COOKIE_NETEASE -v "$PWD":/work --security-opt label=disable \
+  ghcr.io/wang1zhen/songcut:cpu run live.flv --lyrics
+```
+
+写 `MUSIC_U=...` 或者只写值都可以。`MUSIC_U` 等于账号的登录凭证，在网页上退出登录就会失效。
 
 ### 4. 自动打轴
 

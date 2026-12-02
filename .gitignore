@@ -14,3 +14,6 @@ out/
 *.ts
 *.m4a
 *.wav
+# credentials
+*cookie*
+*.cookie

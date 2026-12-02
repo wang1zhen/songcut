@@ -127,7 +127,11 @@ def _lyricbridge(*args: str) -> subprocess.CompletedProcess:
     exe = os.environ.get("LYRICBRIDGE", "lyricbridge")
     if not shutil.which(exe):
         raise FileNotFoundError(f"{exe} not found (set $LYRICBRIDGE)")
-    return subprocess.run([exe, "-q", *args], check=False, capture_output=True, text=True, timeout=60)
+    env = dict(os.environ)
+    cookie = env.get("LYRICBRIDGE_COOKIE_NETEASE", "").strip()
+    if cookie and "=" not in cookie:  # just the MUSIC_U value, as copied from the browser
+        env["LYRICBRIDGE_COOKIE_NETEASE"] = f"MUSIC_U={cookie}"
+    return subprocess.run([exe, "-q", *args], check=False, capture_output=True, text=True, timeout=60, env=env)
 
 
 def lyricbridge_search(provider: str, keyword: str, limit: int = 20) -> list[Candidate]:

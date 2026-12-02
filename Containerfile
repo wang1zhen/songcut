@@ -33,8 +33,10 @@ ENV SONGCUT_WHISPER_DIR=/opt/songcut/models/whisper \
 COPY container/ /tmp/container/
 RUN sh /tmp/container/install-python.sh deps
 COPY --from=lyricbridge /usr/local/bin/lyricbridge /usr/local/bin/lyricbridge
-COPY . /src
-RUN sh /src/container/install-python.sh app && rm -rf /src /tmp/container
+# only what the package needs, so stray local files (media, credentials) never end up in a layer
+COPY pyproject.toml README.md LICENSE /src/
+COPY src/ /src/src/
+RUN sh /tmp/container/install-python.sh app && rm -rf /src /tmp/container
 ENV LYRICBRIDGE_DATA_DIR=/var/lib/lyricbridge \
     HF_HUB_OFFLINE=1 \
     TF_CPP_MIN_LOG_LEVEL=2 \
@@ -72,8 +74,10 @@ ENV SONGCUT_WHISPER_DIR=/opt/songcut/models/whisper \
 COPY container/ /tmp/container/
 RUN sh /tmp/container/install-python.sh deps
 COPY --from=lyricbridge /usr/local/bin/lyricbridge /usr/local/bin/lyricbridge
-COPY . /src
-RUN sh /src/container/install-python.sh app && rm -rf /src /tmp/container
+# only what the package needs, so stray local files (media, credentials) never end up in a layer
+COPY pyproject.toml README.md LICENSE /src/
+COPY src/ /src/src/
+RUN sh /tmp/container/install-python.sh app && rm -rf /src /tmp/container
 # No HSA_OVERRIDE_GFX_VERSION by default: the TensorFlow and PyTorch builds ship kernels for the cards
 # above, and a forced override also applies to integrated GPUs, which makes the HSA runtime fail.
 # Pass `-e HSA_OVERRIDE_GFX_VERSION=...` only for other cards.
