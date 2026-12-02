@@ -82,6 +82,37 @@ def artist_tokens(artists: str | list[str]) -> set[str]:
     return out
 
 
+_BACKING = re.compile(
+    r"\s*[(\[（【]\s*[^()\[\]（）【】]*?(?:instrumental|inst\.?|off[ -]?vocal|karaoke|backing track|カラオケ|"
+    r"オフボーカル|伴奏|纯音乐|純音楽)[^()\[\]（）【】]*[)\]）】]\s*|\s+-\s+(?:instrumental|off vocal|karaoke)\s*$",
+    re.IGNORECASE)
+
+
+def is_backing_track(title: str) -> bool:
+    """Shazam recognised the instrumental / karaoke version: someone is probably singing over it."""
+    return bool(_BACKING.search(title))
+
+
+def strip_backing(title: str) -> str:
+    """'ホンノタビビト(Instrumental) - Hon no tabibito(Instrumental)' -> 'ホンノタビビト - Hon no tabibito'."""
+    return _BACKING.sub(" ", title).strip() or title
+
+
+def drop_romanization(title: str) -> str:
+    """Shazam writes some titles as 'ホンノタビビト - Hon no tabibito': keep the original-script part."""
+    head, sep, tail = title.partition(" - ")
+    if sep and not head.isascii() and tail.isascii():
+        return head.strip()
+    return title
+
+
+def is_romanized(lrc: str) -> bool:
+    """True when the lyric text is (almost) all ASCII letters, e.g. a romaji transcription."""
+    text = re.sub(r"\[[^\]]*\]", "", lrc)
+    letters = [c for c in text if c.isalpha()]
+    return bool(letters) and sum(c.isascii() for c in letters) / len(letters) > 0.95
+
+
 def title_matches(query: str, candidate: str) -> bool:
     return bool(title_keys(query) & title_keys(candidate))
 
@@ -207,6 +238,7 @@ def lrclib_candidates(title: str, artist: str, log=print) -> list[Candidate]:
 
 def find_lyrics(title: str, artist: str, clip_duration: float | None, sources=DEFAULT_SOURCES,
                 max_tries: int = 5, log=print) -> Found | None:
+    title = drop_romanization(strip_backing(title))  # the sung version, not the karaoke track Shazam heard
     for source in sources:
         if source == "netease":
             cands = netease_candidates(title, artist, log)
@@ -219,6 +251,10 @@ def find_lyrics(title: str, artist: str, clip_duration: float | None, sources=DE
                 log(f"    {source} search failed: {exc}")
                 continue
         ranked = rank(cands, title, artist, clip_duration)
+        # Prefer the plain title over arrangements such as "(Twin Piano Live Version)" (their timing
+        # differs), then the original script over romanized uploads, which LRCLIB often has too.
+        # Stable sort, so the duration order is kept within each group.
+        ranked.sort(key=lambda c: (norm(c.title) != norm(title), c.lrc is not None and is_romanized(c.lrc)))
         log(f"    {source}: {len(cands)} results, {len(ranked)} match title + artist")
         for c in ranked[:max_tries]:
             try:

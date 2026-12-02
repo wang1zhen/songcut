@@ -14,18 +14,18 @@ def m(mm, ss=0.0):
 
 
 def test_example_from_readme():
-    # 10:00-11:20 and 11:50-12:40 are 30 s apart -> one song, padded to 09:58.5-12:42
+    # 10:00-11:20 and 11:30-12:40 are 10 s apart -> one song, padded to 09:58.5-12:42
     labels = [
         ("speech", m(9), m(10)),
         ("music", m(10), m(11, 20)),
-        ("speech", m(11, 20), m(11, 50)),
-        ("music", m(11, 50), m(12, 40)),
+        ("speech", m(11, 20), m(11, 30)),
+        ("music", m(11, 30), m(12, 40)),
         ("speech", m(12, 40), m(14)),
     ]
     assert candidates(labels, SegmentParams(), total=m(20)) == [(m(9, 58.5), m(12, 42))]
-    # more than a minute of talk keeps them apart
-    labels[2] = ("speech", m(11, 20), m(12, 21))
-    labels[3] = ("music", m(12, 21), m(13, 40))
+    # 20 s of talk keeps them apart
+    labels[2] = ("speech", m(11, 20), m(11, 40))
+    labels[3] = ("music", m(11, 40), m(12, 50))
     assert len(candidates(labels, SegmentParams(), total=m(20))) == 2
 
 
@@ -61,7 +61,7 @@ def test_song_groups_and_identity_split():
 
     labels = [("music", 0, 100), ("speech", 100, 130), ("music", 130, 250), ("speech", 250, 400),
               ("music", 400, 470)]
-    groups = song_groups(labels, SegmentParams())
+    groups = song_groups(labels, SegmentParams(merge_gap=60))
     assert groups == [[(0, 100), (130, 250)], [(400, 470)]]
     # two different songs 30 s apart -> split at the gap
     assert split_by_identity(groups[0], ["A", "B"]) == [(0, 100, 0), (130, 250, 1)]

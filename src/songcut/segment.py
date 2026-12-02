@@ -17,7 +17,7 @@ SAMPLE_RATE = 16000
 class SegmentParams:
     chunk: float = 300.0        # analyse this many seconds at a time
     context: float = 10.0       # extra audio read before / after each chunk
-    merge_gap: float = 60.0     # music runs closer than this belong to the same song, unless Shazam
+    merge_gap: float = 15.0     # music runs closer than this belong to the same song, unless Shazam
                                 # recognises different songs on either side of the gap
     min_duration: float = 60.0  # shorter clips are dropped
     pad_before: float = 1.5

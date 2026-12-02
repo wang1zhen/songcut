@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -126,7 +127,7 @@ def _pieces(src: Path, group: list[segment.Interval], a: argparse.Namespace, par
 
 def cmd_run(a: argparse.Namespace) -> int:
     from .identify import localized_names
-    from .lyrics import find_lyrics
+    from .lyrics import find_lyrics, is_backing_track, is_romanized, strip_backing
 
     src = _existing(a.input)
     out = Path(a.output) if a.output else src.with_name(src.stem + "_songs")
@@ -159,31 +160,42 @@ def cmd_run(a: argparse.Namespace) -> int:
                 continue
             (s, e), = segment.pad_intervals([(s0, e0)], params.pad_before, params.pad_after, total)
             dur = e - s
+            title, artist = (match.title, match.artist) if match else ("", "")
+            found = None
+            if match and (want_lyrics or not a.keep_bgm):
+                log(f"    {media.fmt_time(s)} - {media.fmt_time(e)}  {title} - {artist}")
+                found = find_lyrics(title, artist, dur, _sources(a.sources), log=log)
+                if not found or is_romanized(found.lrc):
+                    # romanized titles ("Darken", "Seigi") often hide the original ("暗く黒く", "正義")
+                    for alt_title, alt_artist in localized_names(match):
+                        log(f"    retrying as {alt_title} - {alt_artist}")
+                        alt = find_lyrics(alt_title, alt_artist, dur, _sources(a.sources), log=log)
+                        if alt and (not found or not is_romanized(alt.lrc)):
+                            found, title, artist = alt, alt_title, alt_artist
+                            if not is_romanized(alt.lrc):
+                                break
+                if not found and not a.keep_bgm and not is_backing_track(match.title):
+                    # Shazam recognised the recording itself but it has no lyrics anywhere: in a stream
+                    # that is background music playing while the streamer talks, not a song being sung
+                    log(f"    skipping {media.fmt_time(s)} - {media.fmt_time(e)} (background music: "
+                        f"recognised recording without lyrics; --keep-bgm keeps it)")
+                    continue
+            title = strip_backing(title)  # it is sung, so don't call it "(Instrumental)"
             i = len(rows) + 1
-            label = f"{match.title}-{match.artist}" if match else "unknown"
+            label = f"{title}-{artist}" if match else "unknown"
             clip = out / f"{i:02d}_{media.safe_name(label)}{ext}"
             log(f"  [{i:02d}] {media.fmt_time(s)} - {media.fmt_time(e)}  {label}")
             log(f"    cutting -> {clip.name}")
             media.cut(src, clip, s, dur, copy=a.copy, has_video=has_video, crf=a.crf)
-            row = Track(i, clip.name, round(s, 3), round(e, 3), round(dur, 3),
-                        match.title if match else "", match.artist if match else "")
-            if want_lyrics and match:
-                found = find_lyrics(match.title, match.artist, dur, _sources(a.sources), log=log)
-                if not found:
-                    for title, artist in localized_names(match):
-                        log(f"    retrying as {title} - {artist}")
-                        found = find_lyrics(title, artist, dur, _sources(a.sources), log=log)
-                        if found:
-                            row.title, row.artist = title, artist
-                            break
-                if found:
-                    srt, row.status, row.align = _write_lyrics(clip, found.lrc, dur, a.lyrics_offset,
-                                                              align=not a.no_align, whisper_model=a.whisper_model)
-                    row.lyrics_source, row.track_id, row.offset = found.source, found.track_id, a.lyrics_offset
-                    if a.burn_lyrics and has_video:
-                        _burn(clip, srt, sub_style, crf=a.crf)
-                else:
-                    log("    no timed lyrics found")
+            row = Track(i, clip.name, round(s, 3), round(e, 3), round(dur, 3), title, artist)
+            if want_lyrics and found:
+                srt, row.status, row.align = _write_lyrics(clip, found.lrc, dur, a.lyrics_offset,
+                                                          align=not a.no_align, whisper_model=a.whisper_model)
+                row.lyrics_source, row.track_id, row.offset = found.source, found.track_id, a.lyrics_offset
+                if a.burn_lyrics and has_video:
+                    _burn(clip, srt, sub_style, crf=a.crf)
+            elif want_lyrics and match:
+                log("    no timed lyrics found")
             rows.append(row)
             tracks.write(out / tracks.FILENAME, rows)
     log(f"\nDone: {len(rows)} clip(s) in {out}/, see {out / tracks.FILENAME}")
@@ -299,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     g = r.add_argument_group("segmentation")
     g.add_argument("--chunk", type=float, default=300.0, help="INA analysis chunk (s)")
     g.add_argument("--context", type=float, default=10.0, help="extra audio around each chunk (s)")
-    g.add_argument("--merge-gap", type=float, default=60.0,
+    g.add_argument("--merge-gap", type=float, default=15.0,
                    help="music runs closer than this are one song unless Shazam hears different songs (s)")
     g.add_argument("--min-duration", type=float, default=60.0, help="drop clips shorter than this (s)")
     g.add_argument("--pad-before", type=float, default=1.5, help="keep this much before a song (s)")
@@ -311,6 +323,9 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--copy", action="store_true", help="stream copy (fast, cuts on keyframes only)")
     o.add_argument("--crf", type=int, default=18, help="x264 quality when re-encoding")
     o.add_argument("--no-identify", action="store_true", help="skip Shazam")
+    o.add_argument("--keep-bgm", action="store_true",
+                   help="keep clips Shazam recognises but that have no lyrics anywhere (normally dropped "
+                        "as background music)")
     o.add_argument("--shazam-lang", default="zh-CN", help="language of Shazam titles")
     o.add_argument("--shazam-country", default="CN", help="Shazam endpoint country")
     style.add_arguments(r)
@@ -354,6 +369,9 @@ def main(argv: list[str] | None = None) -> int:
     import warnings
 
     warnings.filterwarnings("ignore", message="pkg_resources is deprecated")  # zhconv
+    warnings.filterwarnings("ignore", message=".*Efficient attention on Current AMD GPU")  # torch on ROCm
+    warnings.filterwarnings("ignore", message=r".*(segments failed to align|Failed to align the last)")  # in review
+    os.environ.setdefault("TQDM_DISABLE", "1")  # stable-ts progress bars
     a = build_parser().parse_args(argv)
     return a.func(a)
 

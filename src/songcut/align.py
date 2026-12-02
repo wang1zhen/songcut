@@ -22,6 +22,7 @@ import numpy as np
 
 FRAME = 0.02  # seconds per activity frame
 MIN_ALIGNED_SHARE = 0.6  # below this share of confirmed lines a clip stays a draft
+DISTRUST_SHARE = 0.3     # below this, LRC-only placements are flagged too (nothing backs them up)
 SR = 16000
 
 
@@ -419,8 +420,10 @@ def align_clip(clip: Path, lrc_lines: list[tuple[float, str]], clip_duration: fl
     result.lyrics_match = lyrics_match
     if not lyrics_match:
         result.distrust("the singing barely matches these lyrics (wrong song or wrong lyrics?)")
-    elif result.aligned_share < MIN_ALIGNED_SHARE:
+    elif result.aligned_share < DISTRUST_SHARE:
         result.distrust(f"only {result.aligned_share:.0%} of the lines were confirmed by alignment")
+    elif result.aligned_share < MIN_ALIGNED_SHARE:
+        result.note = f"only {result.aligned_share:.0%} of the lines were confirmed by alignment"
     return result
 
 

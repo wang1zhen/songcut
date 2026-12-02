@@ -31,3 +31,21 @@ def test_rank_filters_and_sorts_by_duration():
         Candidate("netease", "4", "晴天", ["周杰伦"], 200),
     ]
     assert [c.track_id for c in rank(cands, "晴天", "周杰倫", clip_duration=295)] == ["3", "2", "4"]
+
+
+def test_backing_track_titles():
+    from songcut.lyrics import drop_romanization, is_backing_track, strip_backing
+
+    t = "ホンノタビビト(Instrumental) - Hon no tabibito(Instrumental)"
+    assert is_backing_track(t) and drop_romanization(strip_backing(t)) == "ホンノタビビト"
+    assert strip_backing("晴天 (伴奏)") == "晴天" and strip_backing("Song (Off Vocal)") == "Song"
+    assert not is_backing_track("孤独月 (with senya)")
+    assert drop_romanization("Seigi - Remastered") == "Seigi - Remastered"
+
+
+def test_original_script_preferred_over_romaji():
+    from songcut.lyrics import is_romanized
+
+    assert is_romanized("[00:01.00]Toraianguru na en ni hitattemo")
+    assert not is_romanized("[00:01.00]トライアングルな縁に浸っても")
+    assert not is_romanized("[00:01.00]")
