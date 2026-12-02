@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "songcut"
+version = "0.1.0"
+description = "Cut songs out of livestream recordings, identify them and attach timed lyrics"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+# inaSpeechSegmenter and TensorFlow are installed by the Containerfile (with --no-deps,
+# so the CPU and ROCm images can each bring their own TensorFlow build).
+dependencies = [
+    "numpy",
+    "soundfile",
+    "shazamio>=0.9",
+    "zhconv>=1.4",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "ruff"]
+
+[project.scripts]
+songcut = "songcut.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

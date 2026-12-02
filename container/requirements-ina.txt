@@ -1,0 +1,8 @@
+# Runtime dependencies of inaSpeechSegmenter's Segmenter, without TensorFlow / onnxruntime-gpu
+# (inaSpeechSegmenter itself is installed with --no-deps so each image keeps its own TensorFlow).
+numpy
+scipy
+pandas
+scikit-image
+soundfile
+pytextgrid

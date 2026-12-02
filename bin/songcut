@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run songcut in a container with the current directory mounted at /work.
+#
+#   songcut run 录播.flv -o out --lyrics
+#
+# Environment:
+#   SONGCUT_IMAGE            image to use (default: localhost/songcut:rocm if /dev/kfd exists and
+#                            that image is present, otherwise localhost/songcut:cpu)
+#   SONGCUT_ENGINE           podman (default) or docker
+#   LYRICBRIDGE_COOKIE_NETEASE / LYRICBRIDGE_COOKIE_QQ   passed through to lyricbridge
+#   HSA_OVERRIDE_GFX_VERSION passed through when set (not needed for GPUs the image supports)
+set -euo pipefail
+
+engine=${SONGCUT_ENGINE:-podman}
+image=${SONGCUT_IMAGE:-}
+if [[ -z $image ]]; then
+  if [[ -e /dev/kfd ]] && "$engine" image exists localhost/songcut:rocm 2>/dev/null; then
+    image=localhost/songcut:rocm
+  else
+    image=localhost/songcut:cpu
+  fi
+fi
+
+args=(run --rm -i --init -v "$PWD":/work:Z -w /work)
+[[ -t 0 && -t 1 ]] && args+=(-t)
+for v in LYRICBRIDGE_COOKIE_NETEASE LYRICBRIDGE_COOKIE_QQ HSA_OVERRIDE_GFX_VERSION; do
+  [[ -n ${!v:-} ]] && args+=(-e "$v")
+done
+if [[ $image == *rocm* ]]; then
+  args+=(--device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined)
+  if [[ $engine == podman ]]; then
+    args+=(--group-add keep-groups)
+  else
+    args+=(--group-add video --group-add render)
+  fi
+fi
+# A named volume keeps lyricbridge's cache / cookie sign-in between runs.
+args+=(-v songcut-lyricbridge:/var/lib/lyricbridge)
+
+exec "$engine" "${args[@]}" "$image" "$@"

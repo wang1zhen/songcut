@@ -1,0 +1,135 @@
+"""Find song boundaries in a full recording with inaSpeechSegmenter (INA)."""
+
+from __future__ import annotations
+
+import sys
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+
+Interval = tuple[float, float]
+Label = tuple[str, float, float]
+
+SAMPLE_RATE = 16000
+
+
+@dataclass
+class SegmentParams:
+    chunk: float = 300.0        # analyse this many seconds at a time
+    context: float = 10.0       # extra audio read before / after each chunk
+    merge_gap: float = 4.0      # music runs closer than this are joined
+    min_duration: float = 60.0  # shorter runs are dropped
+    pad_before: float = 1.5
+    pad_after: float = 2.0
+    batch_size: int = 256
+
+
+# --- pure functions (unit tested) -------------------------------------------------------------
+
+def chunk_windows(total: float, chunk: float, context: float) -> list[tuple[float, float, float, float]]:
+    """Split [0, total) into chunks. Returns (keep_start, keep_end, read_start, read_end)."""
+    out = []
+    s = 0.0
+    while s < total:
+        e = min(s + chunk, total)
+        out.append((s, e, max(0.0, s - context), min(total, e + context)))
+        s = e
+    return out
+
+
+def clip_labels(labels: list[Label], start: float, end: float) -> list[Label]:
+    """Keep the part of each label that falls inside [start, end)."""
+    out = []
+    for lab, s, e in labels:
+        s2, e2 = max(s, start), min(e, end)
+        if e2 > s2:
+            out.append((lab, s2, e2))
+    return out
+
+
+def music_intervals(labels: list[Label]) -> list[Interval]:
+    return sorted((s, e) for lab, s, e in labels if lab == "music")
+
+
+def merge_intervals(intervals: list[Interval], gap: float) -> list[Interval]:
+    merged: list[list[float]] = []
+    for s, e in sorted(intervals):
+        if merged and s - merged[-1][1] <= gap + 1e-9:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
+
+
+def filter_min(intervals: list[Interval], min_duration: float) -> list[Interval]:
+    return [(s, e) for s, e in intervals if e - s >= min_duration - 1e-9]
+
+
+def pad_intervals(intervals: list[Interval], before: float, after: float, total: float) -> list[Interval]:
+    return [(max(0.0, s - before), min(total, e + after)) for s, e in intervals]
+
+
+def candidates(labels: list[Label], params: SegmentParams, total: float) -> list[Interval]:
+    merged = merge_intervals(music_intervals(labels), params.merge_gap)
+    kept = filter_min(merged, params.min_duration)
+    return pad_intervals(kept, params.pad_before, params.pad_after, total)
+
+
+# --- INA ---------------------------------------------------------------------------------------
+
+def _quiet_tensorflow() -> None:
+    import os
+
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+    warnings.filterwarnings("ignore", category=UserWarning)
+
+
+def _silence_predict(model) -> None:
+    """INA calls model.predict(..., verbose=2), which prints a line per chunk."""
+    predict = model.predict
+
+    def quiet(*args, **kwargs):
+        kwargs["verbose"] = 0
+        return predict(*args, **kwargs)
+
+    model.predict = quiet
+
+
+def run_ina(wav: Path, total: float, params: SegmentParams, log=print) -> list[Label]:
+    """Label the whole 16 kHz mono WAV chunk by chunk and stitch the results together."""
+    _quiet_tensorflow()
+    import numpy as np
+    import soundfile as sf
+    from inaSpeechSegmenter import Segmenter
+    from inaSpeechSegmenter.sidekit_mfcc import mfcc
+
+    try:
+        import tensorflow as tf
+
+        gpus = tf.config.list_physical_devices("GPU")
+        log(f"TensorFlow {tf.__version__}, GPU: {', '.join(g.name for g in gpus) or 'none (CPU)'}")
+    except Exception:  # pragma: no cover - informational only
+        pass
+
+    seg = Segmenter(vad_engine="smn", detect_gender=False, batch_size=params.batch_size)
+    _silence_predict(seg.vad.nn)
+    windows = chunk_windows(total, params.chunk, params.context)
+    labels: list[Label] = []
+    for i, (keep_s, keep_e, read_s, read_e) in enumerate(windows, 1):
+        sig, sr = sf.read(str(wav), start=int(read_s * SAMPLE_RATE), stop=int(read_e * SAMPLE_RATE),
+                          dtype="float32")
+        assert sr == SAMPLE_RATE, sr
+        if len(sig) < SAMPLE_RATE:  # under a second left, nothing to classify
+            continue
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=RuntimeWarning)
+            _, loge, _, mspec = mfcc(sig.astype(np.float32), get_mspec=True)
+        difflen = 0
+        if len(loge) < 68:
+            difflen = 68 - len(loge)
+            mspec = np.concatenate((mspec, np.ones((difflen, 24)) * np.min(mspec)))
+        chunk_labels = seg.segment_feats(mspec, loge, difflen, read_s)
+        labels.extend(clip_labels(chunk_labels, keep_s, keep_e))
+        print(f"\r  INA {i}/{len(windows)}", end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+    return labels

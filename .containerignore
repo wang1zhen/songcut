@@ -1,0 +1,16 @@
+.git
+.venv
+.ruff_cache
+.pytest_cache
+**/__pycache__
+*.egg-info
+build
+dist
+out
+*_songs
+*.mp4
+*.flv
+*.mkv
+*.ts
+*.m4a
+*.wav
