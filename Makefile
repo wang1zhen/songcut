@@ -1,7 +1,8 @@
 ENGINE ?= podman
+REGISTRY ?= ghcr.io/wang1zhen/songcut
 LYRICBRIDGE_REF ?= v0.1.0
 
-.PHONY: all cpu rocm test lint install
+.PHONY: all cpu rocm test lint push-cpu push-rocm
 
 all: cpu
 
@@ -11,13 +12,17 @@ cpu:
 rocm:
 	$(ENGINE) build --target rocm --build-arg LYRICBRIDGE_REF=$(LYRICBRIDGE_REF) -t songcut:rocm .
 
+# The CPU image is also built and pushed by GitHub Actions on every push to main.
+push-cpu: cpu
+	$(ENGINE) push songcut:cpu $(REGISTRY):cpu
+
+# The ROCm image (~20 GB) is too large for GitHub's runners, so it is pushed from here.
+# Needs `podman login ghcr.io` with a token that has the write:packages scope.
+push-rocm: rocm
+	$(ENGINE) push songcut:rocm $(REGISTRY):rocm
+
 test:
 	python3 -m pytest -q
 
 lint:
 	ruff check .
-
-# Put the wrapper on PATH (~/.local/bin by default).
-PREFIX ?= $(HOME)/.local
-install:
-	install -Dm755 bin/songcut $(PREFIX)/bin/songcut

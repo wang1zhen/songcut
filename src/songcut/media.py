@@ -62,19 +62,30 @@ def cut(src: Path, dst: Path, start: float, duration: float, *, copy: bool = Fal
     _run(cmd)
 
 
-def burn(src: Path, srt: Path, dst: Path, *, crf: int = 18, preset: str = "veryfast",
-         style: str = "FontName=Noto Sans CJK SC,FontSize=22,Outline=2,Shadow=0,MarginV=36") -> None:
-    """Render an SRT into the video. The SRT is copied to a temp dir so that file names with
+def burn(src: Path, ass: Path, dst: Path, *, fonts_dir: str | Path | None = None, crf: int = 18,
+         preset: str = "veryfast") -> None:
+    """Render an ASS subtitle file into the video. Files are copied to a temp dir so that names with
     quotes, colons or brackets never have to be escaped inside the filter graph."""
     with tempfile.TemporaryDirectory(prefix="songcut-") as tmp:
-        shutil.copyfile(srt, Path(tmp) / "sub.srt")
+        shutil.copyfile(ass, Path(tmp) / "sub.ass")
+        flt = "ass=sub.ass"
+        if fonts_dir:
+            shutil.copytree(fonts_dir, Path(tmp) / "fonts")
+            flt += ":fontsdir=fonts"
         cmd = FFMPEG + [
-            "-i", str(src.resolve()),
-            "-vf", f"subtitles=sub.srt:charenc=UTF-8:force_style='{style}'",
+            "-i", str(src.resolve()), "-vf", flt,
             "-c:v", "libx264", "-crf", str(crf), "-preset", preset, "-pix_fmt", "yuv420p",
             "-c:a", "copy", "-movflags", "+faststart", str(dst.resolve()),
         ]
         _run(cmd, cwd=tmp)
+
+
+def video_size(path: Path) -> tuple[int, int]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=width,height", "-of", "csv=p=0", str(path)],
+                         check=True, capture_output=True, text=True).stdout.strip()
+    w, h = out.split(",")[:2]
+    return int(w), int(h)
 
 
 _BAD = re.compile(r'[\x00-\x1f/\\:*?"<>|]+')

@@ -1,158 +1,193 @@
 # songcut
 
-把整场直播录播里唱的歌切出来，识别歌名，再配上带时间轴的歌词字幕。整个工具打包成 Podman / Docker 镜像，CPU 和 AMD ROCm 各有一个版本。
+把整场直播录播里唱的歌切出来，识别歌名，配上**自动打轴**的歌词字幕，还可以按指定样式把字幕烧进视频。整个工具就是一个容器镜像，分 CPU 版和 AMD ROCm 版。
 
-Cut every song out of a full livestream recording, identify it, and attach timed lyrics. Packaged as a Podman / Docker image, with a CPU version and an AMD ROCm version.
+Cut every song out of a full livestream recording, identify it, time its lyrics against the actual singing, and optionally burn styled subtitles into the clip. Shipped as a container image (CPU or AMD ROCm).
+
+## 快速开始 Quick start
 
 ```sh
-make cpu            # 或 make rocm（AMD 显卡）/ or `make rocm` for AMD GPUs
-make install        # 把 bin/songcut 装到 ~/.local/bin / installs the wrapper
+podman pull ghcr.io/wang1zhen/songcut:cpu     # 或 :rocm（AMD 显卡）
+
 cd ~/录播
-songcut run 2026-12-01.flv -o out --lyrics
+podman run --rm -it --init -v "$PWD":/work --security-opt label=disable \
+  ghcr.io/wang1zhen/songcut:cpu run 2026-12-01.flv --lyrics
+```
+
+ROCm 版需要把显卡设备传进容器：
+
+```sh
+podman run --rm -it --init -v "$PWD":/work --security-opt label=disable \
+  --device /dev/kfd --device /dev/dri --group-add keep-groups \
+  ghcr.io/wang1zhen/songcut:rocm run 2026-12-01.flv --lyrics
+```
+
+用 Docker 时把 `podman` 换成 `docker`，`--group-add keep-groups` 换成 `--group-add video --group-add render`。
+
+注意几点：
+
+- 容器只看得到当前目录（挂载在 `/work`）。录播、`.lrc`、`.srt` 和字体目录都要放在当前目录下，路径里不能有 `../`。
+- 网易云 Cookie 用 `-e LYRICBRIDGE_COOKIE_NETEASE` 传进去。没有 Cookie 也能用，详见下文。
+- 镜像里已经内置 INA、Demucs、Whisper 三个模型，运行时不会下载，也不会往宿主机写缓存。
+
+想省掉长长的 `podman run`，可以在 shell 里加一个 alias：
+
+```sh
+alias songcut='podman run --rm -it --init -v "$PWD":/work --security-opt label=disable ghcr.io/wang1zhen/songcut:cpu'
+```
+
+### 自己构建 Building
+
+```sh
+make cpu     # -> localhost/songcut:cpu
+make rocm    # -> localhost/songcut:rocm（约 20 GB）
 ```
 
 ## 工作原理 How it works
 
-这套方案把三个问题拆开处理：**哪里在唱、唱的是什么、歌词什么时候显示**。
+整个流程拆成四个问题：**哪里在唱、唱的是什么、歌词是什么、每句歌词什么时候唱**。
 
 ### 1. 找歌曲边界：INA
 
-FFmpeg 先把音频转成 16 kHz 单声道，再交给 [inaSpeechSegmenter](https://github.com/ina-foss/inaSpeechSegmenter)（INA）。它默认每 5 分钟分析一块（`--chunk 300`），每块前后多读 10 秒（`--context 10`）当上下文，但只保留中间这一块的结果，最后拼回整场录播的时间轴。
+FFmpeg 先把音频转成 16 kHz 单声道，交给 [inaSpeechSegmenter](https://github.com/ina-foss/inaSpeechSegmenter)（INA）。默认每 5 分钟分析一块（`--chunk 300`），前后各多读 10 秒当上下文（`--context 10`），只保留中间部分的结果，再拼回整场的时间轴。
 
-处理 INA 标出的 `music` 区间分三步：
+INA 标出的 `music` 区间按下面的规则处理：
 
-1. 间隔不超过 4 秒的合并（`--merge-gap 4`）。
-2. 不足 60 秒的丢掉（`--min-duration 60`）。
-3. 每段前后各留 1.5 秒和 2 秒（`--pad-before 1.5 --pad-after 2`）。
+1. **间隔不超过 4 秒的音乐段先拼成一段。**
+2. **间隔不超过 60 秒的段落归为同一首歌**（`--merge-gap 60`），所以歌中间的间奏、清唱、停下来说两句话都不会把歌切断。如果两首歌之间只聊了不到一分钟，它们会先被放进同一组，再交给下一步的 Shazam 处理：组里的每一段分别识别，相邻两段识别成不同的歌，就从中间的空隙切开；没识别出来的段落并入前一首。
+3. 不足 60 秒的片段丢掉（`--min-duration 60`）。
+4. 每个片段前后各留 1.5 秒和 2 秒（`--pad-before 1.5 --pad-after 2`）。
 
-例如 `10:00–11:20` 和 `11:23–12:40` 会合成一段，最终切出 `09:58.5–12:42`。所以两首歌紧接着唱时，可能会切成一个文件。
-
-INA 的结果缓存在 `out/.songcut/labels.json`。换合并或留白参数重跑时不会再推理，加 `--dry-run` 可以只看候选片段。ROCm 镜像会用 AMD 显卡跑这一步的模型推理。
+INA 的结果缓存在 `<输出目录>/.songcut/labels.json`，改了合并参数重跑时不用再推理。加 `--dry-run` 只列出音乐区段，不识别也不切片。
 
 ### 2. 识别歌曲：Shazam
 
-每个片段最多取两段 12 秒的音频，分别在片段 30% 和 65% 的位置。[ShazamIO](https://github.com/shazamio/ShazamIO) 生成指纹并取回歌名和歌手。翻唱用原曲伴奏时，结果可能指向伴奏对应的原曲。
+每段最多取两个 12 秒的样本，分别在 30% 和 65% 的位置。[ShazamIO](https://github.com/shazamio/ShazamIO) 生成指纹，返回歌名和歌手。
 
-### 3. 匹配歌词：LyricBridge → LRCLIB
+- 如果返回的是罗马音标题（比如 `Seigi`），songcut 会再取这首歌的日文、繁中、英文标题（比如「正義」），用来搜歌词。
+- 翻唱用原曲伴奏时，识别结果可能指向原曲。
 
-先拿歌名和歌手去网易云搜单曲，再比对候选结果：
+### 3. 找歌词：LyricBridge → LRCLIB → QQ 音乐
 
-- 比对前先归一化：统一全半角、大小写，去掉标点和空格，繁体转简体，去掉 `(Live)` 这类括注。
-- 歌名和歌手必须同时匹配。
-- 有多个版本时，优先试时长最接近切片的那个。
+先拿歌名和歌手去网易云搜单曲。比对前会统一全半角、大小写和繁简，去掉标点和 `(Live)` 这类括注。歌名和歌手都要对上；有多个版本时，先试时长和切片最接近的那个。
 
-歌词用 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 按曲目 ID 下载（`lyricbridge get ID --stdout`）。网易云没有可用的带时间轴歌词时，再查 [LRCLIB](https://lrclib.net)，最后试 QQ 音乐（也通过 LyricBridge）。顺序可以用 `--sources` 改。
+歌词按曲目 ID 用 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 下载。网易云没有带时间轴的歌词时，依次去 [LRCLIB](https://lrclib.net) 和 QQ 音乐找。来源顺序可以用 `--sources` 调整。
 
-> LyricBridge 的网易云搜索需要登录 Cookie。没设置 `LYRICBRIDGE_COOKIE_NETEASE` 时，songcut 改用网易云的公开搜索接口。它搜不到部分版权受限的曲库（比如周杰伦），这时歌词通常会由 LRCLIB 或 QQ 音乐补上。
+> LyricBridge 的网易云搜索需要登录 Cookie（`LYRICBRIDGE_COOKIE_NETEASE`）。没有 Cookie 时，songcut 改用网易云的公开搜索接口，有些版权受限的歌会搜不到。
 
-### 4. LRC → SRT
+### 4. 自动打轴
 
-LRC 只写了每句什么时候开始。songcut 让每句在下一句开始时消失，最后一句停留 5 秒。
+LRC 的时间是按录音室版本标的，现场演唱的前奏长度、起唱位置、换气和速度都可能不一样，主播还可能唱一半从头再来。所以 songcut 会把歌词对到**这段切片里实际唱出来的声音**上：
 
-```text
-[00:12.50]第一句   →   00:00:12,500 --> 00:00:17,000  第一句
-[00:17.00]第二句   →   00:00:17,000 --> 00:00:22,000  第二句
-```
+1. **分离人声**：用 [Demucs](https://github.com/facebookresearch/demucs)（htdemucs）把人声从伴奏里分出来，再算出每 20 毫秒有没有人在唱。
+2. **定位**：用 [Whisper](https://github.com/openai/whisper)（turbo，借助 [stable-ts](https://github.com/jianfch/stable-ts)）先把分离出的人声自由转写一遍。把转写结果和歌词都转成读音（日语转平假名、中文转拼音）后做模糊匹配，每找到一句匹配就得到一个候选偏移，最后投票决定 LRC 整体平移多少。切片从歌曲中间开始也能定位。
+3. **逐句强制对齐**：把落在切片范围内的歌词交给 Whisper 做强制对齐，得到每句实际的起止时间。
+4. **逐句判定**：每句都有两个候选时间，一个是 LRC 时间加上偏移，一个是强制对齐的结果。判定规则：
+   - 两者相差 1 秒以内，或者转写也在对齐的位置听到了这句，就采用对齐结果，记为「确认」。
+   - 对齐把句子放进了间奏（那里没有人声），而 LRC 时间那里有人在唱，就保留 LRC 时间，记为 `~`。
+   - 两边都没听到演唱的句子，标为 `!`，需要复核。
+   - 有人在唱、却没有对应歌词的片段（比如多唱的一遍副歌、即兴发挥），标为 `?`。
+5. **整体判断**：同时满足下面三条，`tracks.csv` 里这首记为 `aligned`，否则记为 `draft`：
+   - 转写能认出这份歌词。认不出时，多半是歌认错了，或者歌词找错了。
+   - 至少 60% 的句子得到确认。
+   - 没有 `!` 和 `?`。
 
-`--lyrics-offset 2` 会把所有起止时间推迟 2 秒，负数则提前。
+没有哪种自动方法能保证每一句都对。songcut 的做法是把拿不准的地方明确标出来：每个切片旁边都有一份 `.review.txt`，列出每一句的时间和判定依据。只要检查 `draft` 的切片，并且只看标了 `!`、`?` 的行就够了。
 
-**注意有两条时间轴。** 切片可以从整场录播的 `09:58.5` 开始，但歌词的 `00:12.50` 是从切片开头算的。能不能正好碰上现场唱到第一句，要看现场版和曲库录音有多接近：
+打轴的耗时：在 CPU 上，一首 3 分钟的歌大约 2 分钟；用 ROCm 显卡，一首 3–4 分钟的歌只要二三十秒。不需要打轴时，加 `--no-align` 直接用 LRC 原有的时间，这时状态一律是 `draft`。
 
-- 前奏多了两秒，整首平移就能修好。
-- 第二遍副歌多唱了一轮，后面的歌词就要手动调整。
-
-所以 `tracks.csv` 把自动生成的字幕都标成 `draft`。
+`--lyrics-offset S` 会在打轴结果之上再整体平移 S 秒。
 
 ## 用法 Usage
 
 ```sh
-# 只看会切出哪些片段（INA 结果会缓存）
-songcut run live.flv -o out --dry-run
-
-# 切片 + 歌词（.lrc / .srt）
-songcut run live.flv -o out --lyrics
-
-# 再把字幕烧进视频（另存为 *_burned.mp4）
-songcut run live.flv -o out --burn-lyrics --lyrics-offset 1.5
-
-# 快速流复制，不重新编码（切点会落在关键帧上）
-songcut run live.flv -o out --copy
+songcut run live.flv --dry-run                  # 只看音乐区段
+songcut run live.flv --lyrics                   # 切片 + 歌词 + 自动打轴
+songcut run live.flv --burn-lyrics              # 再把字幕烧进 *_burned.mp4
+songcut run live.flv --lyrics --copy            # 流复制，不重新编码（切点落在关键帧上）
+songcut run live.flv --lyrics --merge-gap 20    # 歌与歌之间间隔短时分得更细
 ```
 
-产物 Output:
+（`songcut` 指上面的 alias，或完整的 `podman run ... ghcr.io/wang1zhen/songcut:cpu`。）
+
+输出目录默认是 `<录播名>_songs/`：
 
 ```
-out/
-├── 01_晴天-周杰伦.mp4
-├── 01_晴天-周杰伦.lrc        # 原始歌词
-├── 01_晴天-周杰伦.srt        # 可以手动校对
-├── 01_晴天-周杰伦_burned.mp4 # --burn-lyrics
+live_songs/
+├── 01_正義-ずっと真夜中でいいのに。.mp4
+├── 01_正義-ずっと真夜中でいいのに。.lrc          # 原始歌词
+├── 01_正義-ずっと真夜中でいいのに。.srt          # 打好轴的字幕，可以手改
+├── 01_正義-ずっと真夜中でいいのに。.review.txt   # 每句的判定依据
+├── 01_正義-ずっと真夜中でいいのに。.ass          # 带样式的字幕（烧录时生成）
+├── 01_正義-ずっと真夜中でいいのに。_burned.mp4
 ├── tracks.csv
-└── .songcut/labels.json      # INA 缓存
+└── .songcut/labels.json                          # INA 缓存
 ```
 
-`tracks.csv` 的列：`index,file,start,end,duration,title,artist,lyrics_source,track_id,offset,status`。`status` 有三个值：
+`tracks.csv` 的列：`index, file, start, end, duration, title, artist, lyrics_source, track_id, offset, status, align`
 
-- `draft`：自动生成的歌词。
-- `manual`：用 `songcut lyrics` 改过的。
-- `none`：没有歌词。
+- `status`：`aligned`（自动打轴，检查通过）、`draft`（需要看一下）、`none`（没有歌词）。
+- `align`：打轴摘要，比如 `OK 89%` 或 `CHECK 56% 7 flagged 2 unassigned`。
+
+### 字幕样式 Subtitle style
+
+`run --burn-lyrics`、`lyrics --burn` 和 `burn` 都接受下面这组样式参数。尺寸的单位是视频像素。
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--font` | 按歌词语言选 Noto Sans CJK JP / SC / KR | 字体名，`songcut fonts` 可以列出镜像里有哪些 |
+| `--fonts-dir DIR` | | 额外的 .ttf / .otf / .ttc 字体目录，必须在当前目录下 |
+| `--font-size PX` | 视频高度的 5.5%（1080p 时为 59） | |
+| `--bold` `--italic` | 关 | |
+| `--letter-spacing PX` | 0 | |
+| `--color` | `#FFFFFF` | 颜色写法：`#RRGGBB`、`#RRGGBBAA`（AA 是不透明度，`FF` 为不透明）或颜色名 |
+| `--outline PX` | 字号的 7% | 描边宽度 |
+| `--outline-color` | `#000000` | |
+| `--shadow PX` | 2 | 阴影偏移，0 表示不要阴影 |
+| `--shadow-color` | `#00000080` | |
+| `--box` | 关 | 在文字后面画实心底框，代替描边 |
+| `--box-color` `--box-padding PX` | `#00000099`，字号的 25% | |
+| `--position` | `bottom` | 可选 `top`、`middle`、`bottom-left`、`top-right` 等，或者用数字 1–9（按小键盘方位） |
+| `--margin-v PX` `--margin-h PX` | 高度的 6%，宽度的 4% | 和画面边缘的距离 |
+
+```sh
+songcut run live.flv --burn-lyrics --font "LXGW WenKai" --fonts-dir fonts \
+  --font-size 64 --color "#FFF6D5" --outline 3 --outline-color "#4A2A6A" --shadow 0
+songcut burn live_songs/03_xxx.mp4 --box --box-color "#000000B0" --position top
+```
+
+烧录时会在切片旁边写一份 `.ass` 样式字幕。也可以不烧录，直接把它交给支持 ASS 的播放器。
 
 ### 修正单个切片 Fixing one clip
 
 ```sh
-# 识别错了 / 没识别出来：指定歌名歌手重新搜
-songcut lyrics out/03_unknown.mp4 --title 晴天 --artist 周杰伦
-
-# 直接指定网易云 ID（或 --qq-id）
-songcut lyrics out/03_xxx.mp4 --netease-id 186016
-
-# 用 LyricBridge 图形界面导出的 .lrc
-songcut lyrics out/03_xxx.mp4 --lrc 晴天.lrc
-
-# 只调整偏移（复用已下载的 .lrc），然后烧录
-songcut lyrics out/03_xxx.mp4 --lyrics-offset 2.3 --burn
-
-# 手动改完 .srt 之后重新烧录
-songcut burn out/03_xxx.mp4
+songcut lyrics live_songs/03_unknown.mp4 --title 晴天 --artist 周杰伦   # 识别错了或没识别出来
+songcut lyrics live_songs/03_xxx.mp4 --netease-id 186016                # 指定网易云 ID（或 --qq-id）
+songcut lyrics live_songs/03_xxx.mp4 --lrc 晴天.lrc                     # 用自己准备的 .lrc
+songcut lyrics live_songs/03_xxx.mp4 --lyrics-offset 0.3 --burn         # 复用已有 .lrc，重新打轴，平移后烧录
+songcut burn   live_songs/03_xxx.mp4                                    # 手改 .srt 之后重新烧录
 ```
 
-这些命令会更新 `tracks.csv` 里对应的一行，并把它标成 `manual`。
+`lyrics` 会重新打轴，并更新 `tracks.csv` 里对应的那一行。
 
 ## 镜像 Images
 
-| tag | base | 用途 |
+| 镜像 | 基础镜像 | 说明 |
 |---|---|---|
-| `songcut:cpu` | `python:3.12-slim` + `tensorflow-cpu` | 哪里都能跑 |
-| `songcut:rocm` | `rocm/tensorflow` (ROCm 7, TF 2.20) | AMD 显卡（ROCm） |
+| `ghcr.io/wang1zhen/songcut:cpu` | `python:3.12-slim` + TensorFlow CPU + PyTorch CPU | 哪里都能跑 |
+| `ghcr.io/wang1zhen/songcut:rocm` | `rocm/tensorflow`（ROCm 7.14, TF 2.20）+ PyTorch 2.11 ROCm | AMD 显卡 |
 
-两个镜像里都有用 `--no-default-features`（只编译命令行）从源码构建的 `lyricbridge`、带 `fonts-noto-cjk` 的 ffmpeg（用来烧录中文字幕），以及已经下载好的 INA 模型。
+两个镜像都包含：
 
-`bin/songcut` 是对 `podman run` 的封装：
+- 从源码编译的 `lyricbridge`（只编命令行部分）
+- ffmpeg 和 Noto CJK 字体
+- 已下载好的 INA、Demucs（htdemucs）、Whisper（turbo）模型
 
-- 把当前目录挂载到 `/work`。容器只看得到当前目录，所以录播、`.lrc` 和 `.srt` 的路径都要在当前目录内，不能用 `../`。
-- 有 `/dev/kfd` 且本地存在 `songcut:rocm` 时，自动用 ROCm 镜像并传入 `/dev/kfd`、`/dev/dri`。
-- 透传 `LYRICBRIDGE_COOKIE_NETEASE`、`LYRICBRIDGE_COOKIE_QQ` 和 `HSA_OVERRIDE_GFX_VERSION`。
-- 用一个命名卷保存 LyricBridge 的数据。
+ROCm 版里的 TensorFlow 和 PyTorch 共用同一套 ROCm SDK，内置这些显卡架构的内核：gfx1030（RX 6000）、gfx1100–1102（RX 7000）、gfx1150/1151、gfx1200/1201（RX 9000）。构建时可以用 `--build-arg TORCH_GFX="..."` 改。
 
-环境变量：
+对这些显卡**不要**设置 `HSA_OVERRIDE_GFX_VERSION`。机器上有核显时，强制覆盖会连核显一起改，导致 ROCm 初始化失败（`HSA_STATUS_ERROR_OUT_OF_RESOURCES`）。只有其他型号的显卡才需要设置，比如 `-e HSA_OVERRIDE_GFX_VERSION=10.3.0`。
 
-- `SONGCUT_IMAGE`：指定镜像。
-- `SONGCUT_ENGINE=docker`：改用 Docker。
-
-ROCm 镜像里的 TensorFlow 自带这些显卡的内核：gfx1030、gfx1100–1102（RX 7000 系列）、gfx1150/1151、gfx1200/1201（RX 9000 系列）和 Instinct 系列。这些显卡不需要设置 `HSA_OVERRIDE_GFX_VERSION`，核显等不支持的设备会被 TensorFlow 自动忽略。
-
-其他显卡才需要手动设置，比如 `HSA_OVERRIDE_GFX_VERSION=10.3.0 songcut ...`。注意：机器上有核显时，强制覆盖会连核显一起套用，可能导致 ROCm 初始化失败（`HSA_STATUS_ERROR_OUT_OF_RESOURCES`）。
-
-songcut 启动时会打印 TensorFlow 用到的 GPU，显示 `none (CPU)` 就说明退回了 CPU。
-
-不用封装脚本，手动运行：
-
-```sh
-podman run --rm -it -v "$PWD":/work:Z localhost/songcut:cpu run live.flv -o out --lyrics
-podman run --rm -it -v "$PWD":/work:Z --device /dev/kfd --device /dev/dri \
-  --group-add keep-groups --security-opt seccomp=unconfined \
-  localhost/songcut:rocm run live.flv -o out --lyrics
-```
+`songcut run` 启动时会打印 TensorFlow 用到的 GPU。如果显示 `none (CPU)`，说明退回了 CPU。
 
 ## 开发 Development
 
@@ -161,8 +196,8 @@ uv venv && uv pip install -e '.[test]'
 make test lint
 ```
 
-单元测试只覆盖纯逻辑：片段合并、LRC→SRT、文本归一化和匹配，不需要 TensorFlow。
+单元测试只覆盖纯逻辑：片段合并与拆分、LRC/SRT/ASS 转换、文本归一化、偏移投票和逐句判定，不需要 TensorFlow 和 PyTorch。
 
 ## 许可 License
 
-Apache-2.0。依赖项各有自己的许可证：inaSpeechSegmenter (MIT)、ShazamIO (MIT)、LyricBridge (Apache-2.0)、FFmpeg (LGPL/GPL)。
+Apache-2.0。依赖各有许可证：inaSpeechSegmenter (MIT)、ShazamIO (MIT)、LyricBridge (Apache-2.0)、Demucs (MIT)、Whisper (MIT)、stable-ts (MIT)、FFmpeg (LGPL/GPL)。

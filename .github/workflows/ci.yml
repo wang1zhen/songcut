@@ -16,4 +16,4 @@ jobs:
       - run: pip install -e '.[test]'
       - run: ruff check .
       - run: pytest -q
-      - run: bash -n bin/songcut container/install-python.sh
+      - run: sh -n container/install-python.sh

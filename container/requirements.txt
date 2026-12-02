@@ -1,0 +1,22 @@
+# Installed with the framework stack pinned (see install-python.sh).
+# inaSpeechSegmenter runtime dependencies (the package itself goes in with --no-deps):
+numpy
+scipy
+pandas
+scikit-image
+soundfile
+pytextgrid
+# openai-whisper runtime dependencies (the package itself goes in with --no-deps):
+more-itertools
+numba
+tiktoken
+tqdm
+# vocal separation and lyric alignment
+demucs==4.1.0
+stable-ts==2.19.1
+# songcut itself (installed with --no-deps afterwards, so keep in sync with pyproject.toml)
+shazamio>=0.9
+zhconv>=1.4
+pykakasi>=2.3
+pypinyin>=0.50
+rapidfuzz>=3

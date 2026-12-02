@@ -9,13 +9,16 @@ description = "Cut songs out of livestream recordings, identify them and attach 
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
-# inaSpeechSegmenter and TensorFlow are installed by the Containerfile (with --no-deps,
-# so the CPU and ROCm images can each bring their own TensorFlow build).
+# inaSpeechSegmenter + TensorFlow and torch + demucs + stable-ts are installed by the Containerfile,
+# so the CPU and ROCm images can each bring their own TensorFlow / PyTorch builds.
 dependencies = [
     "numpy",
     "soundfile",
     "shazamio>=0.9",
     "zhconv>=1.4",
+    "pykakasi>=2.3",
+    "pypinyin>=0.50",
+    "rapidfuzz>=3",
 ]
 
 [project.optional-dependencies]

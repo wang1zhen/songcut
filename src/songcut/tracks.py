@@ -21,7 +21,8 @@ class Track:
     lyrics_source: str = "none"  # netease | lrclib | qq | manual | none
     track_id: str = ""
     offset: float = 0.0
-    status: str = "none"  # draft (auto lyrics) | manual (checked / overridden) | none (no lyrics)
+    status: str = "none"  # aligned (auto-timed and verified) | draft (needs checking) | none (no lyrics)
+    align: str = ""       # e.g. "OK 89%" or "CHECK 56% 7 flagged": see <clip>.review.txt
 
 
 COLUMNS = [f.name for f in fields(Track)]
@@ -51,5 +52,6 @@ def read(path: Path) -> list[Track]:
                 duration=float(d["duration"]), title=d.get("title", ""), artist=d.get("artist", ""),
                 lyrics_source=d.get("lyrics_source", "none"), track_id=d.get("track_id", ""),
                 offset=float(d.get("offset") or 0), status=d.get("status", "none"),
+                align=d.get("align", ""),
             ))
         return rows

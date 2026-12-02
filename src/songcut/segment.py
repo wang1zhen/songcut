@@ -17,11 +17,14 @@ SAMPLE_RATE = 16000
 class SegmentParams:
     chunk: float = 300.0        # analyse this many seconds at a time
     context: float = 10.0       # extra audio read before / after each chunk
-    merge_gap: float = 4.0      # music runs closer than this are joined
-    min_duration: float = 60.0  # shorter runs are dropped
+    merge_gap: float = 60.0     # music runs closer than this belong to the same song, unless Shazam
+                                # recognises different songs on either side of the gap
+    min_duration: float = 60.0  # shorter clips are dropped
     pad_before: float = 1.5
     pad_after: float = 2.0
     batch_size: int = 256
+    split_gap: float = 4.0      # music runs closer than this are always one piece
+    min_run: float = 15.0       # pieces shorter than this are not sent to Shazam on their own
 
 
 # --- pure functions (unit tested) -------------------------------------------------------------
@@ -75,6 +78,37 @@ def candidates(labels: list[Label], params: SegmentParams, total: float) -> list
     return pad_intervals(kept, params.pad_before, params.pad_after, total)
 
 
+def song_groups(labels: list[Label], params: SegmentParams) -> list[list[Interval]]:
+    """Music runs (joined across gaps <= split_gap), grouped across gaps <= merge_gap. A group may hold
+    several songs; split_by_identity() separates them once each run has been identified."""
+    runs = merge_intervals(music_intervals(labels), params.split_gap)
+    groups: list[list[Interval]] = []
+    for r in runs:
+        if groups and r[0] - groups[-1][-1][1] <= params.merge_gap + 1e-9:
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    return [g for g in groups if g[-1][1] - g[0][0] >= params.min_duration - 1e-9]
+
+
+def split_by_identity(runs: list[Interval], keys: list[str | None]) -> list[tuple[float, float, int | None]]:
+    """Cut a group between two runs recognised as different songs. Unrecognised runs stay with the
+    song before them (or the one after, at the start). Returns (start, end, index of the run that
+    named the piece, or None)."""
+    pieces: list[tuple[float, float, int | None]] = []
+    start, end, key, named = runs[0][0], runs[0][1], keys[0], (0 if keys[0] is not None else None)
+    for i in range(1, len(runs)):
+        k = keys[i]
+        if k is not None and key is not None and k != key:
+            pieces.append((start, end, named))
+            start, key, named = runs[i][0], k, i
+        elif key is None and k is not None:
+            key, named = k, i
+        end = runs[i][1]
+    pieces.append((start, end, named))
+    return pieces
+
+
 # --- INA ---------------------------------------------------------------------------------------
 
 def _quiet_tensorflow() -> None:
@@ -107,6 +141,8 @@ def run_ina(wav: Path, total: float, params: SegmentParams, log=print) -> list[L
         import tensorflow as tf
 
         gpus = tf.config.list_physical_devices("GPU")
+        for gpu in gpus:  # leave GPU memory for PyTorch (vocal separation, Whisper) in the same process
+            tf.config.experimental.set_memory_growth(gpu, True)
         log(f"TensorFlow {tf.__version__}, GPU: {', '.join(g.name for g in gpus) or 'none (CPU)'}")
     except Exception:  # pragma: no cover - informational only
         pass
