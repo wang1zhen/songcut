@@ -39,6 +39,9 @@ ENV LYRICBRIDGE_DATA_DIR=/var/lib/lyricbridge \
     HF_HUB_OFFLINE=1 \
     TF_CPP_MIN_LOG_LEVEL=2 \
     PYTHONUNBUFFERED=1
+LABEL org.opencontainers.image.source="https://github.com/wang1zhen/songcut" \
+      org.opencontainers.image.description="Cut songs out of livestream recordings, identify them and time their lyrics" \
+      org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /work
 ENTRYPOINT ["songcut"]
 CMD ["--help"]
@@ -79,6 +82,9 @@ ENV LYRICBRIDGE_DATA_DIR=/var/lib/lyricbridge \
     TF_CPP_MIN_LOG_LEVEL=2 \
     PYTHONUNBUFFERED=1 \
     MIOPEN_LOG_LEVEL=3
+LABEL org.opencontainers.image.source="https://github.com/wang1zhen/songcut" \
+      org.opencontainers.image.description="Cut songs out of livestream recordings, identify them and time their lyrics" \
+      org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /work
 ENTRYPOINT ["songcut"]
 CMD ["--help"]
