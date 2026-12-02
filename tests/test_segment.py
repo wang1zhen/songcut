@@ -70,3 +70,12 @@ def test_song_groups_and_identity_split():
     assert split_by_identity(groups[0], [None, "B"]) == [(0, 250, 1)]
     runs = [(0, 50), (60, 120), (130, 200), (210, 260)]
     assert split_by_identity(runs, ["A", None, "B", "B"]) == [(0, 120, 0), (130, 260, 2)]
+
+
+def test_identity_split_with_candidate_sets():
+    from songcut.segment import split_by_identity
+
+    runs = [(0, 50), (60, 120), (130, 200)]
+    # the first run's locales disagreed ({2, 1}); a later run heard 1 -> still one song
+    assert split_by_identity(runs, [frozenset({"2", "1"}), None, frozenset({"1"})]) == [(0, 200, 0)]
+    assert split_by_identity(runs, [frozenset({"2"}), None, frozenset({"1"})]) == [(0, 120, 0), (130, 200, 2)]

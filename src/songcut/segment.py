@@ -91,15 +91,20 @@ def song_groups(labels: list[Label], params: SegmentParams) -> list[list[Interva
     return [g for g in groups if g[-1][1] - g[0][0] >= params.min_duration - 1e-9]
 
 
-def split_by_identity(runs: list[Interval], keys: list[str | None]) -> list[tuple[float, float, int | None]]:
+def split_by_identity(runs: list[Interval], keys: list) -> list[tuple[float, float, int | None]]:
     """Cut a group between two runs recognised as different songs. Unrecognised runs stay with the
-    song before them (or the one after, at the start). Returns (start, end, index of the run that
+    song before them (or the one after, at the start). A key is a string or a set of candidate keys
+    (two sets are the same song when they share a key). Returns (start, end, index of the run that
     named the piece, or None)."""
+    def differ(a, b) -> bool:
+        a, b = ({a} if isinstance(a, str) else set(a)), ({b} if isinstance(b, str) else set(b))
+        return not a & b
+
     pieces: list[tuple[float, float, int | None]] = []
     start, end, key, named = runs[0][0], runs[0][1], keys[0], (0 if keys[0] is not None else None)
     for i in range(1, len(runs)):
         k = keys[i]
-        if k is not None and key is not None and k != key:
+        if k is not None and key is not None and differ(k, key):
             pieces.append((start, end, named))
             start, key, named = runs[i][0], k, i
         elif key is None and k is not None:

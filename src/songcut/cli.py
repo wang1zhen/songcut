@@ -69,6 +69,24 @@ def _write_lyrics(clip: Path, lrc: str, duration: float, offset: float, *, align
     return srt, ("aligned" if result.ok else "draft"), summary
 
 
+def _save_shazam(out: Path, clip_name: str, match) -> None:
+    """Every locale's Shazam answer per clip, in <output>/.songcut/shazam.json."""
+    path = out / ".songcut" / "shazam.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data[clip_name] = match.to_json()
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _load_names(clip: Path) -> list[tuple[str, str]]:
+    path = clip.parent / ".songcut" / "shazam.json"
+    if not path.exists():
+        return []
+    from .identify import Match
+
+    entry = json.loads(path.read_text(encoding="utf-8")).get(clip.name)
+    return Match.from_json(entry).unique_names() if entry else []
+
+
 def _burned_path(clip: Path) -> Path:
     return clip.with_name(f"{clip.stem}_burned.mp4")
 
@@ -107,10 +125,10 @@ def _sources(text: str) -> list[str]:
 def _pieces(src: Path, group: list[segment.Interval], a: argparse.Namespace, params: segment.SegmentParams):
     """Identify a group of music runs and split it where Shazam hears a different song.
     Yields (start, end, match or None)."""
-    from .identify import identify
+    from .identify import identify, parse_locales
 
     def ident(s: float, e: float):
-        return identify(src, s, e - s, language=a.shazam_lang, country=a.shazam_country, log=log)
+        return identify(src, s, e - s, locales=parse_locales(a.shazam_locales), log=log)
 
     if a.no_identify:
         return [(group[0][0], group[-1][1], None)]
@@ -118,7 +136,8 @@ def _pieces(src: Path, group: list[segment.Interval], a: argparse.Namespace, par
         return [(group[0][0], group[0][1], ident(*group[0]))]
     log(f"    {len(group)} music runs, identifying each")
     matches = [ident(s, e) if e - s >= params.min_run else None for s, e in group]
-    keys = [(m.shazam_key or f"{m.title}|{m.artist}") if m else None for m in matches]
+    # runs are the same song when any of their Shazam tracks agree (locales may disagree on one run)
+    keys = [frozenset(k or f"{m.title}|{m.artist}" for k in m.keys()) if m else None for m in matches]
     pieces = segment.split_by_identity(group, keys)
     if len(pieces) > 1:
         log(f"    split into {len(pieces)} songs")
@@ -126,8 +145,7 @@ def _pieces(src: Path, group: list[segment.Interval], a: argparse.Namespace, par
 
 
 def cmd_run(a: argparse.Namespace) -> int:
-    from .identify import localized_names
-    from .lyrics import find_lyrics, is_backing_track, is_romanized, strip_backing
+    from .lyrics import find_lyrics, is_backing_track, search_title, strip_backing
 
     src = _existing(a.input)
     out = Path(a.output) if a.output else src.with_name(src.stem + "_songs")
@@ -163,23 +181,20 @@ def cmd_run(a: argparse.Namespace) -> int:
             title, artist = (match.title, match.artist) if match else ("", "")
             found = None
             if match and (want_lyrics or not a.keep_bgm):
-                log(f"    {media.fmt_time(s)} - {media.fmt_time(e)}  {title} - {artist}")
-                found = find_lyrics(title, artist, dur, _sources(a.sources), log=log)
-                if not found or is_romanized(found.lrc):
-                    # romanized titles ("Darken", "Seigi") often hide the original ("暗く黒く", "正義")
-                    for alt_title, alt_artist in localized_names(match):
-                        log(f"    retrying as {alt_title} - {alt_artist}")
-                        alt = find_lyrics(alt_title, alt_artist, dur, _sources(a.sources), log=log)
-                        if alt and (not found or not is_romanized(alt.lrc)):
-                            found, title, artist = alt, alt_title, alt_artist
-                            if not is_romanized(alt.lrc):
-                                break
-                if not found and not a.keep_bgm and not is_backing_track(match.title):
+                log(f"    {media.fmt_time(s)} - {media.fmt_time(e)}  Shazam: {match.summary()}")
+                # every locale's name on every source; the song's language decides which lyrics to keep
+                found = find_lyrics(match.unique_names(), dur, _sources(a.sources), log=log)
+                if not found and not a.keep_bgm and not any(is_backing_track(n.title) for n in match.names):
                     # Shazam recognised the recording itself but it has no lyrics anywhere: in a stream
                     # that is background music playing while the streamer talks, not a song being sung
                     log(f"    skipping {media.fmt_time(s)} - {media.fmt_time(e)} (background music: "
                         f"recognised recording without lyrics; --keep-bgm keeps it)")
                     continue
+                if found:
+                    # the track whose name led to the lyrics, named in the song's language
+                    key = match.key_for(*found.query, transform=search_title)
+                    name = match.name_for(found.language, key) or match.name_for(found.language)
+                    title, artist = (name.title, name.artist) if name else found.query
             title = strip_backing(title)  # it is sung, so don't call it "(Instrumental)"
             i = len(rows) + 1
             label = f"{title}-{artist}" if match else "unknown"
@@ -187,7 +202,10 @@ def cmd_run(a: argparse.Namespace) -> int:
             log(f"  [{i:02d}] {media.fmt_time(s)} - {media.fmt_time(e)}  {label}")
             log(f"    cutting -> {clip.name}")
             media.cut(src, clip, s, dur, copy=a.copy, has_video=has_video, crf=a.crf)
-            row = Track(i, clip.name, round(s, 3), round(e, 3), round(dur, 3), title, artist)
+            row = Track(i, clip.name, round(s, 3), round(e, 3), round(dur, 3), title, artist,
+                        shazam=match.summary() if match else "", language=found.language if found else "")
+            if match:
+                _save_shazam(out, clip.name, match)
             if want_lyrics and found:
                 srt, row.status, row.align = _write_lyrics(clip, found.lrc, dur, a.lyrics_offset,
                                                           align=not a.no_align, whisper_model=a.whisper_model)
@@ -230,12 +248,15 @@ def cmd_lyrics(a: argparse.Namespace) -> int:
         source, track_id = (row.lyrics_source, row.track_id) if row else ("manual", "")
         log(f"Reusing {existing.name}")
     else:
-        if not title:
+        names = [(title, artist)] if (a.title or a.artist) else (_load_names(clip) or [(title, artist)])
+        if not names[0][0]:
             sys.exit("no title known for this clip: pass --title/--artist, --netease-id or --lrc")
-        found = find_lyrics(title, artist, duration, _sources(a.sources), log=log)
+        found = find_lyrics(names, duration, _sources(a.sources), log=log)
         if not found:
             sys.exit("no timed lyrics found")
         lrc, source, track_id = found.lrc, found.source, found.track_id
+        if row:
+            row.language = found.language
 
     if subtitles.timed_line_count(lrc) == 0:
         sys.exit("these lyrics have no timestamps")
@@ -326,8 +347,8 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--keep-bgm", action="store_true",
                    help="keep clips Shazam recognises but that have no lyrics anywhere (normally dropped "
                         "as background music)")
-    o.add_argument("--shazam-lang", default="zh-CN", help="language of Shazam titles")
-    o.add_argument("--shazam-country", default="CN", help="Shazam endpoint country")
+    o.add_argument("--shazam-locales", default="zh-CN:CN,ja-JP:JP,en-US:US",
+                   help="ask Shazam in each language:country; all answers are kept and searched for lyrics")
     style.add_arguments(r)
     r.set_defaults(func=cmd_run)
 

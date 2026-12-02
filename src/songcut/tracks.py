@@ -23,6 +23,8 @@ class Track:
     offset: float = 0.0
     status: str = "none"  # aligned (auto-timed and verified) | draft (needs checking) | none (no lyrics)
     align: str = ""       # e.g. "OK 89%" or "CHECK 56% 7 flagged": see <clip>.review.txt
+    language: str = ""    # language of the lyrics (= of the song): ja / zh / ko / en
+    shazam: str = ""      # what Shazam answered in every locale, e.g. "zh-CN: … | ja-JP: … | en-US: …"
 
 
 COLUMNS = [f.name for f in fields(Track)]
@@ -52,6 +54,6 @@ def read(path: Path) -> list[Track]:
                 duration=float(d["duration"]), title=d.get("title", ""), artist=d.get("artist", ""),
                 lyrics_source=d.get("lyrics_source", "none"), track_id=d.get("track_id", ""),
                 offset=float(d.get("offset") or 0), status=d.get("status", "none"),
-                align=d.get("align", ""),
+                align=d.get("align", ""), language=d.get("language", ""), shazam=d.get("shazam", ""),
             ))
         return rows

@@ -65,16 +65,32 @@ INA 的结果缓存在 `<输出目录>/.songcut/labels.json`，改了合并参�
 
 ### 2. 识别歌曲：Shazam
 
-每段最多取两个 12 秒的样本，分别在 30% 和 65% 的位置。[ShazamIO](https://github.com/shazamio/ShazamIO) 生成指纹，返回歌名和歌手。
+每段最多取两个 12 秒的样本，分别在 30% 和 65% 的位置，由 [ShazamIO](https://github.com/shazamio/ShazamIO) 在本地生成指纹。
 
-- 如果返回的是罗马音标题（比如 `Seigi`），songcut 会再取这首歌的日文、繁中、英文标题（比如「正義」），用来搜歌词。
-- 翻唱用原曲伴奏时，识别结果可能指向原曲。
+每个样本会依次用 **zh-CN、ja-JP、en-US** 三个语言地区发给 Shazam 识别，三份回答全部保留（`--shazam-locales` 可以修改这个列表）。同一首歌在不同语言下的名字常常不一样，比如 `Darken / ZUTOMAYO` 在 ja-JP 下是「暗く黒く / ずっと真夜中でいいのに。」。某个语言没识别出来时，就用其他语言识别到的曲目 key 补查这个语言的名字。
 
-### 3. 找歌词：LyricBridge → LRCLIB → QQ 音乐
+- 不同语言偶尔会认成不同的曲目（比如 zh-CN 认成正确的歌，ja-JP 和 en-US 却认成一首不相干的歌）。这时每个曲目都保留，并分别补齐各语言的名字，再拿所有名字去查歌词。**最终以查到歌词的那个曲目为准**，切片也按它命名。判断同组相邻段是不是同一首歌时，只要两段的候选曲目有交集，就视为同一首。
+- 地区不提供的曲目，Shazam 会返回「Unavailable」且没有歌手，这种回答直接丢弃。
+- 识别出的名字写在 `tracks.csv` 的 `shazam` 列；每个语言的完整回答（曲目 key、ISRC、流派、链接）写在 `<输出目录>/.songcut/shazam.json`。
+- 每个样本要发 3 次请求。为了避免被 Shazam 限流，请求之间至少间隔 6 秒，所以识别阶段比只用一种语言慢三倍左右。
+- 主播跟着伴奏唱时，识别结果可能是原曲，也可能是伴奏版（Instrumental）。
 
-先拿歌名和歌手去网易云搜单曲。比对前会统一全半角、大小写和繁简，去掉标点和 `(Live)` 这类括注。歌名和歌手都要对上；有多个版本时，先试时长和切片最接近的那个。
+### 3. 找歌词：网易云、LRCLIB、QQ 音乐
 
-歌词按曲目 ID 用 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 下载。网易云没有带时间轴的歌词时，依次去 [LRCLIB](https://lrclib.net) 和 QQ 音乐找。来源顺序可以用 `--sources` 调整。
+Shazam 给出的**每一个名字**都会拿到**每一个平台**上查。比对候选结果时：
+
+- 先统一全半角、大小写和繁简，去掉标点和 `(Live)`、`(Instrumental)` 这类括注；
+- 歌名和歌手都要对上。
+
+找到的所有带时间轴的歌词都作为候选，再按语言挑选：
+
+1. **判断歌曲的语言**：逐行看每份候选歌词，含假名的行算日语，含韩文的算韩语，含汉字的算中文，其余算英语（开头的「作词 :」之类署名行不计入）。多数候选是哪种语言，就认定这首歌是哪种语言。日文歌的罗马音版本、外语歌的中文翻译版只是少数，会被排除。
+2. **只保留这种语言的歌词**：中文歌用中文歌词，日文歌用日文歌词，英文歌用英文歌词。
+3. **在同语言的候选里挑一份**：歌名完全一致的优先（排除钢琴版、Live 版之类改编），其次按 `--sources` 的平台顺序（默认网易云 → LRCLIB → QQ 音乐），最后挑时长和切片最接近的。
+
+切片的文件名和 `tracks.csv` 里的歌名，也用这首歌所属语言下 Shazam 给的名字。
+
+歌词通过 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 按曲目 ID 从网易云和 QQ 音乐下载；[LRCLIB](https://lrclib.net) 直接返回歌词。
 
 > LyricBridge 的网易云搜索需要登录 Cookie。没有 Cookie 时，songcut 会改用网易云的公开搜索接口，一般也够用。有些歌（比如周杰伦的）因为版权原因，网易云登录后也搜不到。这时歌词通常会从 LRCLIB 或 QQ 音乐找到；也可以用 `songcut lyrics --netease-id` 直接指定曲目 ID。
 
@@ -90,7 +106,7 @@ LYRICBRIDGE_COOKIE_NETEASE="$(cat ~/.config/songcut/netease.cookie)" \
   ghcr.io/wang1zhen/songcut:cpu run live.flv --lyrics
 ```
 
-写 `MUSIC_U=...` 或者只写值都可以。`MUSIC_U` 等于账号的登录凭证，在网页上退出登录就会失效。
+写 `MUSIC_U=...` 或者只写值都可以。QQ 音乐的搜索目前也要求登录，需要的话用 `LYRICBRIDGE_COOKIE_QQ` 传入 QQ 音乐的 Cookie；不传时会跳过 QQ 音乐。`MUSIC_U` 等于账号的登录凭证，在网页上退出登录就会失效。
 
 ### 4. 自动打轴
 
@@ -138,13 +154,17 @@ live_songs/
 ├── 01_正義-ずっと真夜中でいいのに。.ass          # 带样式的字幕（烧录时生成）
 ├── 01_正義-ずっと真夜中でいいのに。_burned.mp4
 ├── tracks.csv
-└── .songcut/labels.json                          # INA 缓存
+└── .songcut/
+    ├── labels.json                               # INA 缓存
+    └── shazam.json                               # 每个片段在各语言下的 Shazam 回答
 ```
 
-`tracks.csv` 的列：`index, file, start, end, duration, title, artist, lyrics_source, track_id, offset, status, align`
+`tracks.csv` 的列：`index, file, start, end, duration, title, artist, lyrics_source, track_id, offset, status, align, language, shazam`
 
 - `status`：`aligned`（自动打轴，检查通过）、`draft`（需要看一下）、`none`（没有歌词）。
 - `align`：打轴摘要，比如 `OK 89%` 或 `CHECK 56% 7 flagged 2 unassigned`。
+- `language`：歌词（也就是这首歌）的语言，取值为 `ja` / `zh` / `ko` / `en`。
+- `shazam`：Shazam 在每个语言下的回答，比如 `zh-CN: Darken / ZUTOMAYO | ja-JP: 暗く黒く / ずっと真夜中でいいのに。 | en-US: Darken / ZUTOMAYO`。各语言认成不同曲目时，各曲目之间用 ` || ` 分隔。
 
 ### 字幕样式 Subtitle style
 

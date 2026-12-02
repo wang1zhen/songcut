@@ -13,6 +13,8 @@ unit tested.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -352,7 +354,8 @@ def _whisper(model_name: str):
 def force_align(vocals: np.ndarray, texts: list[str], language: str,
                 model_name: str) -> list[tuple[float, float, float]]:
     model = _whisper(model_name)
-    res = model.align(vocals, "\n".join(texts), language=language, original_split=True, verbose=None)
+    with contextlib.redirect_stderr(io.StringIO()):  # stable-ts' "Adjustment" bar ignores verbose
+        res = model.align(vocals, "\n".join(texts), language=language, original_split=True, verbose=None)
     out = []
     segs = list(res.segments)
     for i in range(len(texts)):

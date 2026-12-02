@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from .subtitles import timed_line_count
+from .subtitles import parse_lrc, timed_line_count
 
 USER_AGENT = "songcut/0.1 (+https://github.com/wang1zhen/songcut)"
 MIN_TIMED_LINES = 3
@@ -36,6 +36,10 @@ class Found:
     title: str
     artists: list[str]
     lrc: str
+    language: str = ""      # ja / zh / ko / en, from the lyric text (see lyric_language)
+    exact: bool = False     # the title equals the one searched for (no "(Live)" etc.)
+    duration: float = 0.0
+    query: tuple[str, str] = ("", "")
 
 
 # --- text matching -----------------------------------------------------------------------------
@@ -236,33 +240,122 @@ def lrclib_candidates(title: str, artist: str, log=print) -> list[Candidate]:
     return out
 
 
-def find_lyrics(title: str, artist: str, clip_duration: float | None, sources=DEFAULT_SOURCES,
-                max_tries: int = 5, log=print) -> Found | None:
-    title = drop_romanization(strip_backing(title))  # the sung version, not the karaoke track Shazam heard
-    for source in sources:
-        if source == "netease":
-            cands = netease_candidates(title, artist, log)
-        elif source == "lrclib":
-            cands = lrclib_candidates(title, artist, log)
-        else:
-            try:
-                cands = lyricbridge_search(source, f"{title} {artist}")
-            except Exception as exc:
-                log(f"    {source} search failed: {exc}")
-                continue
-        ranked = rank(cands, title, artist, clip_duration)
-        # Prefer the plain title over arrangements such as "(Twin Piano Live Version)" (their timing
-        # differs), then the original script over romanized uploads, which LRCLIB often has too.
-        # Stable sort, so the duration order is kept within each group.
-        ranked.sort(key=lambda c: (norm(c.title) != norm(title), c.lrc is not None and is_romanized(c.lrc)))
-        log(f"    {source}: {len(cands)} results, {len(ranked)} match title + artist")
-        for c in ranked[:max_tries]:
-            try:
-                lrc = c.lrc if c.lrc is not None else lyricbridge_lrc(c.source, c.track_id)
-            except Exception as exc:
-                log(f"    {source} {c.track_id}: {exc}")
-                continue
-            if timed_line_count(lrc) >= MIN_TIMED_LINES:
-                log(f"    lyrics: {source} {c.track_id} {c.title} - {' / '.join(c.artists)} ({c.duration:.0f}s)")
-                return Found(source, c.track_id, c.title, c.artists, lrc)
+_LRC_TAG = re.compile(r"\[[^\]]*\]|<[^>]*>")
+
+
+def lyric_language(lrc: str) -> str:
+    """Language of the lyric text, by the share of lines in each script (credit lines such as
+    "作词 : Ed Sheeran" are skipped): kana -> ja, hangul -> ko, Han -> zh, otherwise Latin -> en.
+    Romanized Japanese therefore counts as en, which is what lets choose_lyrics() skip it."""
+    lines = [b for _, b in parse_lrc(lrc) if b] or [_LRC_TAG.sub("", x).strip() for x in lrc.splitlines()]
+    lines = [x for x in lines if x]
+    if not lines:
+        return ""
+
+    def share(pattern: str) -> float:
+        return sum(bool(re.search(pattern, x)) for x in lines) / len(lines)
+
+    if share(r"[\u3040-\u30ff]") >= 0.2:
+        return "ja"
+    if share(r"[\uac00-\ud7af]") >= 0.2:
+        return "ko"
+    if share(r"[\u4e00-\u9fff]") >= 0.3:
+        return "zh"
+    if share(r"[A-Za-z]") > 0:
+        return "en"
+    return ""
+
+
+def search_title(title: str) -> str:
+    """The title to search for: the sung version, not the karaoke track Shazam heard."""
+    return drop_romanization(strip_backing(title))
+
+
+_quiet_sources: set[str] = set()
+
+
+def search_source(source: str, title: str, artist: str, clip_duration: float | None,
+                  max_tries: int = 3, log=print) -> Found | None:
+    """Best timed lyrics for one (title, artist) on one source."""
+    title = search_title(title)
+    if source == "netease":
+        cands = netease_candidates(title, artist, log)
+    elif source == "lrclib":
+        cands = lrclib_candidates(title, artist, log)
+    else:
+        try:
+            cands = lyricbridge_search(source, f"{title} {artist}")
+        except Exception as exc:
+            msg = str(exc).splitlines()[0][:120]
+            if "登录" in msg or "login" in msg.lower():  # e.g. QQ without LYRICBRIDGE_COOKIE_QQ
+                if source not in _quiet_sources:
+                    _quiet_sources.add(source)
+                    log(f"    {source}: search needs a login cookie, results will be patchy "
+                        f"(further failures not shown): {msg}")
+            else:
+                log(f"    {source}: search failed: {msg}")
+            return None
+    ranked = rank(cands, title, artist, clip_duration)
+    # Prefer the plain title over arrangements such as "(Twin Piano Live Version)" (their timing
+    # differs), then the original script over romanized uploads, which LRCLIB often has too.
+    # Stable sort, so the duration order is kept within each group.
+    ranked.sort(key=lambda c: (norm(c.title) != norm(title), c.lrc is not None and is_romanized(c.lrc)))
+    log(f"    {source} \"{title} / {artist}\": {len(cands)} results, {len(ranked)} match title + artist")
+    for c in ranked[:max_tries]:
+        try:
+            lrc = c.lrc if c.lrc is not None else lyricbridge_lrc(c.source, c.track_id)
+        except Exception as exc:
+            log(f"    {source} {c.track_id}: {exc}")
+            continue
+        if timed_line_count(lrc) >= MIN_TIMED_LINES:
+            return Found(c.source, c.track_id, c.title, c.artists, lrc, lyric_language(lrc),
+                         norm(c.title) == norm(title), c.duration, (title, artist))
     return None
+
+
+def collect_lyrics(names: list[tuple[str, str]], clip_duration: float | None, sources=DEFAULT_SOURCES,
+                   log=print) -> list[Found]:
+    """Timed lyrics for every name (e.g. the zh-CN, ja-JP and en-US titles Shazam gave) on every source."""
+    found: list[Found] = []
+    seen: set[tuple[str, str]] = set()
+    for source in sources:
+        for title, artist in names:
+            f = search_source(source, title, artist, clip_duration, log=log)
+            if f and (f.source, f.track_id) not in seen:
+                seen.add((f.source, f.track_id))
+                found.append(f)
+                log(f"      -> {f.source} {f.track_id} {f.title} - {' / '.join(f.artists)} "
+                    f"[{f.language or '?'}{', exact' if f.exact else ''}]")
+    return found
+
+
+LANGUAGE_PRIORITY = ("ja", "zh", "ko", "en")  # breaks ties: a script specific to one language wins
+
+
+def choose_lyrics(found: list[Found], clip_duration: float | None = None,
+                  sources=DEFAULT_SOURCES) -> Found | None:
+    """The song's language is the one most of the lyric candidates are written in; keep only lyrics in
+    that language (a Chinese song gets Chinese lyrics, a Japanese song Japanese ones, not a romanized
+    or translated upload), then prefer an exact title, the earlier source and the closest duration."""
+    langs = [f.language for f in found if f.language]
+    if not langs:
+        return None
+    counts = {lang: langs.count(lang) for lang in set(langs)}
+    language = max(counts, key=lambda lang: (counts[lang], -LANGUAGE_PRIORITY.index(lang)
+                                              if lang in LANGUAGE_PRIORITY else -99))
+    pool = [f for f in found if f.language == language]
+    order = {s: i for i, s in enumerate(sources)}
+    pool.sort(key=lambda f: (not f.exact, order.get(f.source, 99),
+                             abs(f.duration - clip_duration) if clip_duration and f.duration else 1e9))
+    return pool[0]
+
+
+def find_lyrics(names: list[tuple[str, str]] | tuple[str, str], clip_duration: float | None,
+                sources=DEFAULT_SOURCES, log=print) -> Found | None:
+    if isinstance(names, tuple):
+        names = [names]
+    found = choose_lyrics(collect_lyrics(names, clip_duration, sources, log), clip_duration, sources)
+    if found:
+        log(f"    lyrics: {found.source} {found.track_id} {found.title} - {' / '.join(found.artists)} "
+            f"[{found.language}] ({found.duration:.0f}s)")
+    return found
