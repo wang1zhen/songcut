@@ -1,7 +1,7 @@
 # songcut images. Build with podman (or docker):
 #   podman build --target cpu  -t songcut:cpu  .
 #   podman build --target rocm -t songcut:rocm .
-ARG LYRICBRIDGE_REF=v0.1.0
+ARG LYRICBRIDGE_REF=v0.2.1
 ARG ROCM_TF_IMAGE=docker.io/rocm/tensorflow:rocm7.14.1-ubuntu24.04-py3.12-tf2.20
 ARG TF_CPU_VERSION=2.20.*
 ARG TORCH_VERSION=2.11.0

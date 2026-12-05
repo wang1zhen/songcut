@@ -1,6 +1,6 @@
 ENGINE ?= podman
 REGISTRY ?= ghcr.io/wang1zhen/songcut
-LYRICBRIDGE_REF ?= v0.1.0
+LYRICBRIDGE_REF ?= v0.2.1
 
 .PHONY: all cpu rocm test lint push-cpu push-rocm
 

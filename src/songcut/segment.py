@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import warnings
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ class SegmentParams:
     batch_size: int = 256
     split_gap: float = 4.0      # music runs closer than this are always one piece
     min_run: float = 15.0       # pieces shorter than this are not sent to Shazam on their own
+    min_loudness_ratio: float = 0.60  # drop music runs quieter than this share of overall RMS (0 disables)
 
 
 # --- pure functions (unit tested) -------------------------------------------------------------
@@ -112,6 +114,81 @@ def split_by_identity(runs: list[Interval], keys: list) -> list[tuple[float, flo
         end = runs[i][1]
     pieces.append((start, end, named))
     return pieces
+
+
+def drop_quiet_music(
+    labels: list[Label],
+    run_rms: list[tuple[Interval, float]],
+    global_rms: float,
+    min_ratio: float,
+) -> list[Label]:
+    """Drop 'music' labels overlapping any run whose RMS is below global_rms * min_ratio."""
+    if min_ratio <= 0 or global_rms <= 0:
+        return labels
+    thresh = global_rms * min_ratio
+    quiet = [r for r, rms in run_rms if rms < thresh]
+    if not quiet:
+        return labels
+    return [
+        (lab, s, e)
+        for lab, s, e in labels
+        if lab != "music" or not any(s < re and e > rs for rs, re in quiet)
+    ]
+
+
+# --- loudness filtering ------------------------------------------------------------------------
+
+def wav_overall_rms(wav: Path, block_frames: int = SAMPLE_RATE * 60) -> float:
+    """Compute exact overall RMS of a WAV file in constant memory."""
+    import numpy as np
+    import soundfile as sf
+
+    sum_sq = 0.0
+    count = 0
+    with sf.SoundFile(str(wav)) as f:
+        for block in f.blocks(blocksize=block_frames, dtype="float64"):
+            if block.size == 0:
+                continue
+            sum_sq += float(np.sum(block * block))
+            count += block.size
+    return math.sqrt(sum_sq / count) if count > 0 else 0.0
+
+
+def interval_rms(wav: Path, start: float, end: float) -> float:
+    """Compute RMS of the [start, end) seconds interval in a WAV file."""
+    import numpy as np
+    import soundfile as sf
+
+    if end <= start:
+        return 0.0
+    with sf.SoundFile(str(wav)) as f:
+        sr = f.samplerate
+        s = max(0, int(start * sr))
+        e = max(s, int(end * sr))
+        if e <= s or s >= len(f):
+            return 0.0
+        f.seek(s)
+        sig = f.read(e - s, dtype="float64")
+    if sig.size == 0:
+        return 0.0
+    return math.sqrt(float(np.mean(sig * sig)))
+
+
+def filter_quiet_music(wav: Path, labels: list[Label], params: SegmentParams, log=print) -> list[Label]:
+    """Drop music runs quieter than params.min_loudness_ratio of the recording's overall RMS."""
+    if params.min_loudness_ratio <= 0:
+        return labels
+    global_rms = wav_overall_rms(wav)
+    if global_rms <= 0:
+        return labels
+    runs = merge_intervals(music_intervals(labels), params.split_gap)
+    run_rms = [(r, interval_rms(wav, r[0], r[1])) for r in runs]
+    thresh = global_rms * params.min_loudness_ratio
+    dropped = sum(1 for _, rms in run_rms if rms < thresh)
+    if dropped:
+        log(f"Filtered {dropped} quiet music run(s) below {params.min_loudness_ratio:g}x "
+            f"overall loudness (RMS {thresh:.4f} vs overall {global_rms:.4f})")
+    return drop_quiet_music(labels, run_rms, global_rms, params.min_loudness_ratio)
 
 
 # --- INA ---------------------------------------------------------------------------------------

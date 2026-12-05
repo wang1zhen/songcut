@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, media, segment, style, subtitles, tracks
+from . import __version__, lyrics, media, segment, style, subtitles, tracks
 from .tracks import Track
 
 
@@ -25,7 +25,8 @@ def _labels_cached(src: Path, out: Path, params: segment.SegmentParams, total: f
     cache = work / "labels.json"
     st = src.stat()
     key = {"source": src.name, "size": st.st_size, "mtime": int(st.st_mtime),
-           "chunk": params.chunk, "context": params.context}
+           "chunk": params.chunk, "context": params.context,
+           "min_loudness_ratio": params.min_loudness_ratio}
     if cache.exists():
         data = json.loads(cache.read_text())
         if data.get("key") == key:
@@ -36,6 +37,7 @@ def _labels_cached(src: Path, out: Path, params: segment.SegmentParams, total: f
     media.extract_wav(src, wav)
     log(f"Running INA on {media.fmt_time(total)} in {params.chunk:g}s chunks (+{params.context:g}s context)")
     labels = segment.run_ina(wav, total, params, log=log)
+    labels = segment.filter_quiet_music(wav, labels, params, log=log)
     cache.write_text(json.dumps({"key": key, "labels": labels}))
     if not keep_wav:
         wav.unlink(missing_ok=True)
@@ -152,7 +154,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     total, has_video = media.probe(src)
     params = segment.SegmentParams(a.chunk, a.context, a.merge_gap, a.min_duration, a.pad_before,
-                                   a.pad_after, a.batch_size)
+                                   a.pad_after, a.batch_size, min_loudness_ratio=a.min_loudness_ratio)
     sub_style = style.from_args(a)
 
     labels = _labels_cached(src, out, params, total, a.keep_temp)
@@ -228,7 +230,7 @@ def _row_for(clip: Path) -> tuple[list[Track], Track | None]:
 
 
 def cmd_lyrics(a: argparse.Namespace) -> int:
-    from .lyrics import find_lyrics, lyricbridge_lrc
+    from .lyrics import find_lyrics, lyric_language, lyricbridge_lrc
 
     clip = _existing(a.clip)
     duration, has_video = media.probe(clip)
@@ -243,6 +245,15 @@ def cmd_lyrics(a: argparse.Namespace) -> int:
     elif a.netease_id or a.qq_id:
         source, track_id = ("netease", a.netease_id) if a.netease_id else ("qq", a.qq_id)
         lrc = lyricbridge_lrc(source, track_id)
+    elif a.track:
+        source, sep, track_id = a.track.partition(":")
+        source, track_id = source.strip().lower(), track_id.strip()
+        if not sep or not source or not track_id:
+            sys.exit(f"invalid --track {a.track!r}: expected SOURCE:ID (e.g. kugou:<hash>)")
+        lrc = lyricbridge_lrc(source, track_id)
+    elif a.url:
+        source, track_id = "url", a.url.strip()
+        lrc = lyricbridge_lrc(None, track_id)
     elif existing.exists() and not (a.title or a.artist or a.search):
         lrc = existing.read_text(encoding="utf-8-sig")
         source, track_id = (row.lyrics_source, row.track_id) if row else ("manual", "")
@@ -250,13 +261,12 @@ def cmd_lyrics(a: argparse.Namespace) -> int:
     else:
         names = [(title, artist)] if (a.title or a.artist) else (_load_names(clip) or [(title, artist)])
         if not names[0][0]:
-            sys.exit("no title known for this clip: pass --title/--artist, --netease-id or --lrc")
+            sys.exit("no title known for this clip: pass --title/--artist, --track SOURCE:ID, --url, "
+                     "--netease-id or --lrc")
         found = find_lyrics(names, duration, _sources(a.sources), log=log)
         if not found:
             sys.exit("no timed lyrics found")
         lrc, source, track_id = found.lrc, found.source, found.track_id
-        if row:
-            row.language = found.language
 
     if subtitles.timed_line_count(lrc) == 0:
         sys.exit("these lyrics have no timestamps")
@@ -266,6 +276,7 @@ def cmd_lyrics(a: argparse.Namespace) -> int:
     log(f"Wrote {clip.with_suffix('.lrc').name} and {srt.name} (offset {offset:+g}s)")
     if row:
         row.title, row.artist = title, artist
+        row.language = lyric_language(lrc)
         row.lyrics_source, row.track_id, row.offset = source, track_id, offset
         row.status, row.align = status, summary
         tracks.write(clip.parent / tracks.FILENAME, rows)
@@ -310,10 +321,11 @@ class _Help(argparse.ArgumentDefaultsHelpFormatter):
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_sources = ",".join(lyrics.DEFAULT_SOURCES)
     p = argparse.ArgumentParser(
         prog="songcut",
         description="Cut songs out of a livestream recording, identify them (Shazam) and attach timed "
-                    "lyrics (NetEase via lyricbridge, LRCLIB).",
+                    "lyrics (multi-source via lyricbridge, plus LRCLIB).",
     )
     p.add_argument("--version", action="version", version=f"songcut {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
@@ -325,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--burn-lyrics", action="store_true", help="also render the .srt into <clip>_burned.mp4")
     r.add_argument("--lyrics-offset", type=float, default=0.0, metavar="S",
                    help="extra delay for every line after timing, S seconds (negative = earlier)")
-    r.add_argument("--sources", default="netease,lrclib,qq", help="lyric sources, in order")
+    r.add_argument("--sources", default=default_sources, help="lyric sources, in order")
     r.add_argument("--no-align", action="store_true",
                    help="skip automatic timing (vocal separation + Whisper); use the LRC times as they are")
     r.add_argument("--whisper-model", default="turbo", help="Whisper model for automatic timing")
@@ -338,6 +350,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--pad-before", type=float, default=1.5, help="keep this much before a song (s)")
     g.add_argument("--pad-after", type=float, default=2.0, help="keep this much after a song (s)")
     g.add_argument("--batch-size", type=int, default=256, help="INA inference batch size")
+    g.add_argument("--min-loudness-ratio", type=float, default=0.60,
+                   help="drop music runs quieter than this share of the recording's overall RMS loudness (0 disables)")
     g.add_argument("--dry-run", action="store_true", help="only print the music sections (no Shazam)")
     g.add_argument("--keep-temp", action="store_true", help="keep the 16 kHz analysis WAV")
     o = r.add_argument_group("output")
@@ -358,13 +372,16 @@ def build_parser() -> argparse.ArgumentParser:
     src = ly.add_mutually_exclusive_group()
     src.add_argument("--netease-id", help="use this NetEase song id")
     src.add_argument("--qq-id", help="use this QQ Music song id")
+    src.add_argument("--track", metavar="SOURCE:ID",
+                     help="use this lyricbridge track, e.g. kugou:<hash>, migu:<id>, kuwo:<id>")
+    src.add_argument("--url", help="fetch lyrics from a track URL (provider auto-detected by lyricbridge)")
     src.add_argument("--lrc", help="use this .lrc file (for example one saved from LyricBridge)")
     src.add_argument("--search", action="store_true", help="search again even if a .lrc exists")
     ly.add_argument("--title", help="song title (overrides the Shazam result)")
     ly.add_argument("--artist", help="artist (overrides the Shazam result)")
     ly.add_argument("--lyrics-offset", type=float, metavar="S",
                     help="extra delay for every line after timing, S seconds (default: the value in tracks.csv)")
-    ly.add_argument("--sources", default="netease,lrclib,qq", help="lyric sources, in order")
+    ly.add_argument("--sources", default=default_sources, help="lyric sources, in order")
     ly.add_argument("--burn", action="store_true", help="also render <clip>_burned.mp4")
     ly.add_argument("--no-align", action="store_true", help="use the LRC times as they are")
     ly.add_argument("--whisper-model", default="turbo")

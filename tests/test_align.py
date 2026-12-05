@@ -11,6 +11,9 @@ from songcut.align import (
     fine_offset,
     guess_language,
     reading,
+    review_text,
+    sung_text,
+    to_cues,
     vote_offset,
 )
 
@@ -88,3 +91,33 @@ def test_language_and_reading():
     assert guess_language(["君の記憶"]) == "ja" and guess_language(["晴天"]) == "zh"
     assert reading("晴天", "zh") == "qingtian"
     assert reading("ＡＢＣ！", "en") == "abc"
+
+
+def test_sung_text_selects_matching_language():
+    assert sung_text("single line", "ja") == "single line"
+    assert sung_text("吸引彼此\n惹かれ合うのに", "ja") == "惹かれ合うのに"
+    assert sung_text("惹かれ合うのに\n吸引彼此", "ja") == "惹かれ合うのに"
+    assert sung_text("惹かれ合うのに\n吸引彼此", "zh") == "吸引彼此"
+    assert sung_text("English line\n사랑해", "ko") == "사랑해"
+    assert sung_text("中文翻译\nHello world", "en") == "Hello world"
+    # fallback to first non-empty line when no line matches
+    assert sung_text("華鳥風月\n花鸟风月", "ja") == "華鳥風月"
+    assert sung_text("123\n456", "en") == "123"
+
+
+def test_bilingual_preserved_through_align_output():
+    lines = [(10.0, "惹かれ合うのに\n吸引彼此"), (20.0, "一瞬の夏だったよ\n一瞬的夏天")]
+    hyp = reading("もう居ないのに惹かれ合うのに", "ja")
+    times = [30.0 + 0.2 * i for i in range(len(hyp))]
+    anchors = find_anchors(lines, [(hyp, times)], "ja")
+    assert anchors[0] and not anchors[1]
+
+    forced = [(10.1, 13.0, 0.9), (20.1, 23.0, 0.9)]
+    act = act_from([(10, 14), (20, 24)], 30)
+    res = decide(lines, forced, 0.0, act, 30.0, AlignParams())
+    cues = to_cues(res)
+    assert [text for _, _, text in cues] == ["惹かれ合うのに\n吸引彼此", "一瞬の夏だったよ\n一瞬的夏天"]
+
+    review = review_text(res, lambda t: f"{t:.1f}")
+    assert "惹かれ合うのに / 吸引彼此" in review
+    assert "一瞬の夏だったよ / 一瞬的夏天" in review

@@ -48,8 +48,21 @@ def parse_lrc(text: str, drop_credits: bool = True) -> list[Line]:
         lines.extend((t, body) for t in stamps)
     # [offset:+500] means "show lyrics 0.5 s earlier"
     lines = sorted(((max(0.0, t - offset_ms / 1000), body) for t, body in lines), key=lambda x: x[0])
+    # merge consecutive entries at the same timestamp (e.g. bilingual original + translation)
+    merged: list[Line] = []
+    i = 0
+    while i < len(lines):
+        t0 = lines[i][0]
+        parts: list[str] = []
+        while i < len(lines) and lines[i][0] - t0 <= 1e-3 + 1e-9:
+            b = lines[i][1]
+            if b and b not in parts:
+                parts.append(b)
+            i += 1
+        merged.append((t0, "\n".join(parts)))
+    lines = merged
     if drop_credits:
-        while lines and (not lines[0][1] or _CREDIT.match(lines[0][1])):
+        while lines and (not lines[0][1] or all(_CREDIT.match(p) for p in lines[0][1].splitlines() if p)):
             lines.pop(0)
     return lines
 

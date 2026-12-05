@@ -43,3 +43,29 @@ def test_multiple_timestamps_tags_and_credits():
 
 def test_three_digit_milliseconds():
     assert parse_lrc("[01:02.345]x")[0][0] == 62.345
+
+
+def test_bilingual_same_timestamp_merges_into_multiline():
+    text = (
+        "[00:00.000]作词 : 作者\n[00:00.000]Lyricist : Author\n"
+        "[00:13.060]華鳥風月\n[00:13.060]花鸟风月\n"
+        "[00:18.000]重複\n[00:18.000]重複\n"
+        "[00:22.000]\n[00:22.000]\n"
+        "[00:30.000]最後の行\n[00:30.001]最后一行\n"
+    )
+    lines = parse_lrc(text)
+    assert lines == [
+        (13.06, "華鳥風月\n花鸟风月"),
+        (18.0, "重複"),
+        (22.0, ""),
+        (30.0, "最後の行\n最后一行"),
+    ]
+    cues = to_cues(lines)
+    assert cues == [
+        (13.06, 18.0, "華鳥風月\n花鸟风月"),
+        (18.0, 22.0, "重複"),
+        (30.0, 35.0, "最後の行\n最后一行"),
+    ]
+    srt = lrc_to_srt(text)
+    assert "1\n00:00:13,060 --> 00:00:18,000\n華鳥風月\n花鸟风月\n" in srt
+    assert "3\n00:00:30,000 --> 00:00:35,000\n最後の行\n最后一行\n" in srt

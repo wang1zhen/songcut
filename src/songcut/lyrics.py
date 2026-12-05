@@ -1,4 +1,4 @@
-"""Find a timed LRC for (title, artist): NetEase via lyricbridge, then LRCLIB (and optionally QQ)."""
+"""Find a timed LRC for (title, artist) via lyricbridge (NetEase, QQ, Kugou, Migu, Kuwo, ...) and LRCLIB."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .subtitles import parse_lrc, timed_line_count
 
 USER_AGENT = "songcut/0.1 (+https://github.com/wang1zhen/songcut)"
 MIN_TIMED_LINES = 3
-DEFAULT_SOURCES = ("netease", "lrclib", "qq")
+DEFAULT_SOURCES = ("netease", "lrclib", "qq", "kugou", "migu", "kuwo")
 
 
 @dataclass
@@ -171,56 +171,40 @@ def _lyricbridge(*args: str) -> subprocess.CompletedProcess:
 
 def lyricbridge_search(provider: str, keyword: str, limit: int = 20) -> list[Candidate]:
     p = _lyricbridge("search", keyword, "-s", provider, "-t", "song", "-n", str(limit), "--json")
-    if p.returncode != 0:
+    if p.returncode not in (0, 1):
         raise RuntimeError(f"lyricbridge search exit {p.returncode}: {p.stderr.strip()}")
+    stdout = (p.stdout or "").strip()
+    if not stdout:
+        return []
     out = []
-    for group in json.loads(p.stdout or "[]"):
+    for group in json.loads(stdout):
+        group_provider = group.get("provider") or provider
         for it in group.get("items", []):
             if it.get("kind") == "song":
-                out.append(Candidate(provider, str(it["display_id"]), it.get("title", ""),
+                out.append(Candidate(group_provider, str(it["display_id"]), it.get("title", ""),
                                      list(it.get("artists") or []), (it.get("duration_ms") or 0) / 1000))
     return out
 
 
-def lyricbridge_lrc(provider: str, track_id: str) -> str:
-    p = _lyricbridge("get", track_id, "-s", provider, "--stdout", "--types", "origin", "--format", "lrc",
-                     "--verbatim", "off")
+def lyricbridge_lrc(provider: str | None, track_id: str) -> str:
+    args = ["get", track_id]
+    if provider:
+        args += ["-s", provider]
+    args += ["--stdout", "--types", "origin", "--format", "lrc", "--verbatim", "off"]
+    p = _lyricbridge(*args)
     if p.returncode != 0:
         raise RuntimeError(f"lyricbridge get exit {p.returncode}: {p.stderr.strip()}")
     return p.stdout
 
 
 def netease_public_search(keyword: str, limit: int = 30) -> list[Candidate]:
-    """Anonymous NetEase search (lyricbridge's NetEase search needs a cookie).
-    Some restricted catalogues are hidden from anonymous searches."""
+    """Anonymous NetEase fallback search when lyricbridge NetEase search fails."""
     data = _http_json("https://music.163.com/api/cloudsearch/pc",
                       {"s": keyword, "type": 1, "limit": limit, "offset": 0},
                       referer="https://music.163.com/", method="POST")
     songs = ((data or {}).get("result") or {}).get("songs") or []
     return [Candidate("netease", str(s["id"]), s.get("name", ""), [a.get("name", "") for a in s.get("ar") or []],
                       (s.get("dt") or 0) / 1000) for s in songs]
-
-
-_lyricbridge_netease_search_ok = True
-
-
-def netease_candidates(title: str, artist: str, log=print) -> list[Candidate]:
-    global _lyricbridge_netease_search_ok
-    out: list[Candidate] = []
-    for keyword in dict.fromkeys([f"{title} {artist}".strip(), title]):
-        if _lyricbridge_netease_search_ok:
-            try:
-                out += lyricbridge_search("netease", keyword)
-                continue
-            except Exception as exc:
-                _lyricbridge_netease_search_ok = False
-                log(f"    lyricbridge NetEase search unavailable ({str(exc).splitlines()[0][:100]}); "
-                    f"using NetEase's public search (set LYRICBRIDGE_COOKIE_NETEASE for full results)")
-        try:
-            out += netease_public_search(keyword)
-        except Exception as exc:
-            log(f"    NetEase public search failed: {exc}")
-    return out
 
 
 def lrclib_candidates(title: str, artist: str, log=print) -> list[Candidate]:
@@ -274,28 +258,49 @@ def search_title(title: str) -> str:
 _quiet_sources: set[str] = set()
 
 
+def _lyricbridge_query(source: str, keyword: str, log=print) -> list[Candidate] | None:
+    try:
+        return lyricbridge_search(source, keyword)
+    except Exception as exc:
+        msg = str(exc).splitlines()[0][:120]
+        if source == "netease":
+            if "netease_fallback" not in _quiet_sources:
+                _quiet_sources.add("netease_fallback")
+                log(f"    lyricbridge NetEase search failed ({msg}); "
+                    f"falling back to NetEase public search (further fallbacks not shown)")
+            try:
+                return netease_public_search(keyword)
+            except Exception as exc2:
+                log(f"    NetEase public search failed: {exc2}")
+                return None
+        if "exit 3:" in msg or "登录" in msg or "login" in msg.lower():
+            if source not in _quiet_sources:
+                _quiet_sources.add(source)
+                log(f"    {source}: search needs a login cookie, results will be patchy "
+                    f"(further failures not shown): {msg}")
+        else:
+            log(f"    {source}: search failed: {msg}")
+        return None
+
+
 def search_source(source: str, title: str, artist: str, clip_duration: float | None,
                   max_tries: int = 3, log=print) -> Found | None:
     """Best timed lyrics for one (title, artist) on one source."""
     title = search_title(title)
-    if source == "netease":
-        cands = netease_candidates(title, artist, log)
-    elif source == "lrclib":
+    if source == "lrclib":
         cands = lrclib_candidates(title, artist, log)
+        ranked = rank(cands, title, artist, clip_duration)
     else:
-        try:
-            cands = lyricbridge_search(source, f"{title} {artist}")
-        except Exception as exc:
-            msg = str(exc).splitlines()[0][:120]
-            if "登录" in msg or "login" in msg.lower():  # e.g. QQ without LYRICBRIDGE_COOKIE_QQ
-                if source not in _quiet_sources:
-                    _quiet_sources.add(source)
-                    log(f"    {source}: search needs a login cookie, results will be patchy "
-                        f"(further failures not shown): {msg}")
-            else:
-                log(f"    {source}: search failed: {msg}")
+        primary = f"{title} {artist}".strip()
+        cands = _lyricbridge_query(source, primary, log)
+        if cands is None:
             return None
-    ranked = rank(cands, title, artist, clip_duration)
+        ranked = rank(cands, title, artist, clip_duration)
+        if not ranked and artist.strip() and title != primary:
+            extra = _lyricbridge_query(source, title, log)
+            if extra:
+                cands = cands + extra
+                ranked = rank(cands, title, artist, clip_duration)
     # Prefer the plain title over arrangements such as "(Twin Piano Live Version)" (their timing
     # differs), then the original script over romanized uploads, which LRCLIB often has too.
     # Stable sort, so the duration order is kept within each group.

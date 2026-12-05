@@ -3,6 +3,7 @@ from songcut.segment import (
     candidates,
     chunk_windows,
     clip_labels,
+    drop_quiet_music,
     filter_min,
     merge_intervals,
     pad_intervals,
@@ -79,3 +80,50 @@ def test_identity_split_with_candidate_sets():
     # the first run's locales disagreed ({2, 1}); a later run heard 1 -> still one song
     assert split_by_identity(runs, [frozenset({"2", "1"}), None, frozenset({"1"})]) == [(0, 200, 0)]
     assert split_by_identity(runs, [frozenset({"2"}), None, frozenset({"1"})]) == [(0, 120, 0), (130, 200, 2)]
+
+
+def test_drop_quiet_music_filters_bgm_and_keeps_singing_and_speech():
+    # calibrated against livestream RMS: overall=0.0564, quiet BGM ~0.0186 (0.33x) & 0.0261 (0.46x),
+    # soft singing ~0.0398 (0.71x), loud singing ~0.110 (1.95x), default threshold 0.60x (~0.0338)
+    assert SegmentParams().min_loudness_ratio == 0.60
+    labels = [
+        ("music", 0.0, 120.0),
+        ("speech", 120.0, 130.0),
+        ("music", 130.0, 250.0),
+        ("music", 260.0, 480.0),
+        ("speech", 480.0, 500.0),
+        ("music", 500.0, 720.0),
+    ]
+    run_rms = [
+        ((0.0, 120.0), 0.0186),     # quiet BGM (~0.33x) -> drop
+        ((130.0, 250.0), 0.0261),   # quiet BGM (~0.46x) -> drop
+        ((260.0, 480.0), 0.0398),   # soft singing (~0.71x) -> keep
+        ((500.0, 720.0), 0.1100),   # loud singing (~1.95x) -> keep
+    ]
+    kept = drop_quiet_music(labels, run_rms, global_rms=0.0564, min_ratio=0.60)
+    assert kept == [
+        ("speech", 120.0, 130.0),
+        ("music", 260.0, 480.0),
+        ("speech", 480.0, 500.0),
+        ("music", 500.0, 720.0),
+    ]
+
+
+def test_drop_quiet_music_noop_when_disabled_or_silent():
+    labels = [("music", 0.0, 100.0), ("speech", 100.0, 120.0)]
+    run_rms = [((0.0, 100.0), 0.001)]
+    assert drop_quiet_music(labels, run_rms, global_rms=0.05, min_ratio=0.0) == labels
+    assert drop_quiet_music(labels, run_rms, global_rms=0.05, min_ratio=-0.5) == labels
+    assert drop_quiet_music(labels, run_rms, global_rms=0.0, min_ratio=0.60) == labels
+
+
+def test_drop_quiet_music_exact_boundary_and_threshold():
+    labels = [
+        ("music", 0.0, 50.0),
+        ("music", 50.0, 100.0),  # touches quiet run at 50.0, does not overlap
+    ]
+    run_rms = [
+        ((0.0, 50.0), 0.24),     # below 0.25 -> drop
+        ((50.0, 100.0), 0.25),   # equal to threshold -> keep
+    ]
+    assert drop_quiet_music(labels, run_rms, global_rms=0.5, min_ratio=0.5) == [("music", 50.0, 100.0)]

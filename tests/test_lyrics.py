@@ -1,3 +1,9 @@
+import json
+import subprocess
+
+import pytest
+
+from songcut import cli, lyrics
 from songcut.lyrics import Candidate, artist_matches, norm, rank, title_matches
 
 
@@ -103,3 +109,227 @@ def test_locales_that_disagree_keep_every_track():
     assert key == "1" and m.name_for("ja", key).title == "僕らの記憶を掠わないで"
     assert " || " in m.summary()
     assert _name({"title": "Unavailable", "url": "https://www.shazam.com/notfound"}, "zh-CN", "x") is None
+
+
+SAMPLE_LRC = "[00:01.00]刮风这天 我试过握着你手\n[00:05.00]但偏偏 雨渐渐\n[00:10.00]大到我看你不见\n"
+
+
+def _cp(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(["lyricbridge"], returncode, stdout, stderr)
+
+
+def test_lyricbridge_search_parses_json_and_group_provider(monkeypatch):
+    payload = [
+        {
+            "provider": "kugou",
+            "kind": "song",
+            "items": [
+                {"kind": "song", "display_id": "abc123", "title": "晴天", "artists": ["周杰伦"], "duration_ms": 269000},
+                {"kind": "album", "display_id": "alb1", "title": "叶惠美", "artists": ["周杰伦"], "duration_ms": 0},
+            ],
+        },
+        {
+            "kind": "song",
+            "items": [
+                {"kind": "song", "display_id": "m1", "title": "晴天", "artists": ["周杰伦"], "duration_ms": 0},
+            ],
+        },
+    ]
+    monkeypatch.setattr(lyrics, "_lyricbridge", lambda *args: _cp(0, json.dumps(payload)))
+
+    cands = lyrics.lyricbridge_search("all", "晴天")
+    assert len(cands) == 2
+    assert cands[0] == Candidate("kugou", "abc123", "晴天", ["周杰伦"], 269.0)
+    assert cands[1] == Candidate("all", "m1", "晴天", ["周杰伦"], 0.0)
+
+
+def test_lyricbridge_search_exit_codes(monkeypatch):
+    # Exit 1 with empty/whitespace stdout -> empty list
+    monkeypatch.setattr(lyrics, "_lyricbridge", lambda *args: _cp(1, "   \n", "no results"))
+    assert lyrics.lyricbridge_search("kugou", "unknown") == []
+
+    # Exit 1 with partial JSON stdout -> parses returned items
+    partial = [{"provider": "migu", "items": [{"kind": "song", "display_id": "42", "title": "T", "artists": ["A"]}]}]
+    monkeypatch.setattr(lyrics, "_lyricbridge", lambda *args: _cp(1, json.dumps(partial), "partial"))
+    cands = lyrics.lyricbridge_search("all", "T")
+    assert [(c.source, c.track_id) for c in cands] == [("migu", "42")]
+
+    # Exit 3 (need login) and exit 4 (network/rate-limit) -> RuntimeError
+    for code, err in ((3, "need login"), (4, "rate limited")):
+        monkeypatch.setattr(lyrics, "_lyricbridge", lambda *args, c=code, e=err: _cp(c, "", e))
+        with pytest.raises(RuntimeError, match=f"exit {code}: {err}"):
+            lyrics.lyricbridge_search("qq", "晴天")
+
+
+def test_lyricbridge_lrc_with_and_without_provider(monkeypatch):
+    calls: list[tuple[str, ...]] = []
+
+    def fake_lb(*args: str):
+        calls.append(args)
+        return _cp(0, SAMPLE_LRC)
+
+    monkeypatch.setattr(lyrics, "_lyricbridge", fake_lb)
+
+    assert lyrics.lyricbridge_lrc("kugou", "hash1") == SAMPLE_LRC
+    assert calls[-1] == ("get", "hash1", "-s", "kugou", "--stdout", "--types", "origin", "--format", "lrc",
+                         "--verbatim", "off")
+
+    assert lyrics.lyricbridge_lrc(None, "https://music.163.com/song?id=186016") == SAMPLE_LRC
+    assert "-s" not in calls[-1]
+    assert calls[-1][:2] == ("get", "https://music.163.com/song?id=186016")
+
+
+@pytest.mark.parametrize("source", ["netease", "kugou"])
+def test_search_source_skips_bare_title_when_first_query_matches(monkeypatch, source):
+    queries: list[str] = []
+
+    def fake_search(provider: str, keyword: str, limit: int = 20):
+        queries.append(keyword)
+        return [Candidate(provider, "100", "晴天", ["周杰伦"], 269.0)]
+
+    monkeypatch.setattr(lyrics, "_quiet_sources", set())
+    monkeypatch.setattr(lyrics, "lyricbridge_search", fake_search)
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda p, tid: SAMPLE_LRC)
+
+    found = lyrics.search_source(source, "晴天", "周杰伦", 270.0, log=lambda _: None)
+    assert found is not None and found.source == source and found.track_id == "100"
+    assert queries == ["晴天 周杰伦"]
+
+
+@pytest.mark.parametrize("source", ["netease", "kugou"])
+def test_search_source_retries_bare_title_when_first_query_unmatched(monkeypatch, source):
+    queries: list[str] = []
+
+    def fake_search(provider: str, keyword: str, limit: int = 20):
+        queries.append(keyword)
+        if keyword == "晴天 周杰伦":
+            return [Candidate(provider, "wrong", "雨天", ["周杰伦"], 269.0)]
+        return [Candidate(provider, "200", "晴天", ["周杰伦"], 269.0)]
+
+    monkeypatch.setattr(lyrics, "_quiet_sources", set())
+    monkeypatch.setattr(lyrics, "lyricbridge_search", fake_search)
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda p, tid: SAMPLE_LRC)
+
+    found = lyrics.search_source(source, "晴天", "周杰伦", 270.0, log=lambda _: None)
+    assert found is not None and found.track_id == "200"
+    assert queries == ["晴天 周杰伦", "晴天"]
+
+
+def test_search_source_netease_transient_fallback_not_sticky(monkeypatch):
+    lb_calls = 0
+    pub_calls = 0
+    logs: list[str] = []
+
+    def fake_lb_search(provider: str, keyword: str, limit: int = 20):
+        nonlocal lb_calls
+        lb_calls += 1
+        if lb_calls == 1:
+            raise RuntimeError("lyricbridge search exit 4: temporary network error")
+        return [Candidate("netease", "2", "晴天", ["周杰伦"], 269.0)]
+
+    def fake_pub_search(keyword: str, limit: int = 30):
+        nonlocal pub_calls
+        pub_calls += 1
+        return [Candidate("netease", "1", "晴天", ["周杰伦"], 269.0)]
+
+    monkeypatch.setattr(lyrics, "_quiet_sources", set())
+    monkeypatch.setattr(lyrics, "lyricbridge_search", fake_lb_search)
+    monkeypatch.setattr(lyrics, "netease_public_search", fake_pub_search)
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda p, tid: SAMPLE_LRC)
+
+    # First call hits transient error -> falls back to public search
+    f1 = lyrics.search_source("netease", "晴天", "周杰伦", 269.0, log=logs.append)
+    assert f1 is not None and f1.track_id == "1"
+    assert lb_calls == 1 and pub_calls == 1
+    assert any("falling back to NetEase public search" in m for m in logs)
+
+    # Second call uses lyricbridge again (no sticky latch)
+    f2 = lyrics.search_source("netease", "晴天", "周杰伦", 269.0, log=logs.append)
+    assert f2 is not None and f2.track_id == "2"
+    assert lb_calls == 2 and pub_calls == 1
+
+
+def test_search_source_exit_3_login_logged_once(monkeypatch):
+    logs: list[str] = []
+    monkeypatch.setattr(lyrics, "_quiet_sources", set())
+    monkeypatch.setattr(
+        lyrics,
+        "lyricbridge_search",
+        lambda provider, keyword, limit=20: (_ for _ in ()).throw(RuntimeError("lyricbridge search exit 3: auth")),
+    )
+
+    assert lyrics.search_source("qq", "晴天", "周杰伦", 269.0, log=logs.append) is None
+    assert lyrics.search_source("qq", "晴天", "周杰伦", 269.0, log=logs.append) is None
+    assert sum("needs a login cookie" in m for m in logs) == 1
+
+
+def test_search_source_duration_zero_candidates(monkeypatch):
+    monkeypatch.setattr(lyrics, "_quiet_sources", set())
+    monkeypatch.setattr(
+        lyrics,
+        "lyricbridge_search",
+        lambda provider, keyword, limit=20: [Candidate(provider, "migu1", "晴天", ["周杰伦"], 0.0)],
+    )
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda p, tid: SAMPLE_LRC)
+
+    found = lyrics.search_source("migu", "晴天", "周杰伦", 269.0, log=lambda _: None)
+    assert found is not None and found.source == "migu" and found.track_id == "migu1" and found.duration == 0.0
+
+
+def test_cli_parser_defaults_and_track_url_args():
+    parser = cli.build_parser()
+    expected_sources = ",".join(lyrics.DEFAULT_SOURCES)
+    assert expected_sources == "netease,lrclib,qq,kugou,migu,kuwo"
+
+    run_args = parser.parse_args(["run", "stream.mp4"])
+    assert run_args.sources == expected_sources
+
+    ly_default = parser.parse_args(["lyrics", "clip.mp4"])
+    assert ly_default.sources == expected_sources
+
+    ly_track = parser.parse_args(["lyrics", "clip.mp4", "--track", "kugou:abc123"])
+    assert ly_track.track == "kugou:abc123" and ly_track.url is None
+
+    ly_url = parser.parse_args(["lyrics", "clip.mp4", "--url", "https://music.163.com/song?id=186016"])
+    assert ly_url.url == "https://music.163.com/song?id=186016" and ly_url.track is None
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["lyrics", "clip.mp4", "--track", "kugou:1", "--url", "https://example.com/1"])
+
+
+def test_cmd_lyrics_track_url_and_language_update(monkeypatch, tmp_path):
+    from songcut import media, tracks
+
+    clip = tmp_path / "01_test.mp4"
+    clip.write_bytes(b"")
+    tracks.write(tmp_path / tracks.FILENAME, [tracks.Track(1, clip.name, 0.0, 100.0, 100.0, "晴天", "周杰伦")])
+
+    lrc_calls: list[tuple[str | None, str]] = []
+
+    def fake_lrc(provider: str | None, track_id: str) -> str:
+        lrc_calls.append((provider, track_id))
+        return SAMPLE_LRC
+
+    monkeypatch.setattr(media, "probe", lambda p: (100.0, True))
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", fake_lrc)
+
+    # Valid --track
+    args = cli.build_parser().parse_args(["lyrics", str(clip), "--track", "Kugou:abc:def", "--no-align"])
+    assert cli.cmd_lyrics(args) == 0
+    assert lrc_calls[-1] == ("kugou", "abc:def")
+    row = tracks.read(tmp_path / tracks.FILENAME)[0]
+    assert row.lyrics_source == "kugou" and row.track_id == "abc:def" and row.language == "zh"
+
+    # Valid --url
+    url = "https://music.163.com/song?id=186016"
+    args = cli.build_parser().parse_args(["lyrics", str(clip), "--url", url, "--no-align"])
+    assert cli.cmd_lyrics(args) == 0
+    assert lrc_calls[-1] == (None, url)
+    row = tracks.read(tmp_path / tracks.FILENAME)[0]
+    assert row.lyrics_source == "url" and row.track_id == url and row.language == "zh"
+
+    # Invalid --track
+    for bad in ("kugou", ":id", "kugou:"):
+        args = cli.build_parser().parse_args(["lyrics", str(clip), "--track", bad, "--no-align"])
+        with pytest.raises(SystemExit, match="invalid --track"):
+            cli.cmd_lyrics(args)

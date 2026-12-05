@@ -21,9 +21,9 @@ LANGUAGE_FONTS = {"ja": "Noto Sans CJK JP", "zh": "Noto Sans CJK SC", "ko": "Not
 @dataclass
 class SubStyle:
     font: str | None = None          # None: Noto Sans CJK JP / SC / KR depending on the lyrics
-    size: float | None = None        # px; None: 5.5 % of the video height
+    size: float = 80.0               # px
     color: str = "#FFFFFF"
-    outline_color: str = "#000000"
+    outline_color: str = "#9FCBE3"
     outline: float | None = None     # px; None: 7 % of the font size
     shadow: float = 2.0              # px offset
     shadow_color: str = "#00000080"
@@ -64,7 +64,7 @@ def _ass_text(text: str) -> str:
 
 def to_ass(cues: list[tuple[float, float, str]], style: SubStyle, width: int, height: int,
            language: str = "zh") -> str:
-    size = style.size or round(height * 0.055)
+    size = style.size or 80.0
     outline = style.outline if style.outline is not None else max(1.0, round(size * 0.07, 1))
     margin_v = style.margin_v if style.margin_v is not None else round(height * 0.06)
     margin_h = style.margin_h if style.margin_h is not None else round(width * 0.04)
@@ -130,13 +130,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--font", help="font family (default: Noto Sans CJK JP/SC/KR by lyric language; "
                                   "see `songcut fonts`)")
     g.add_argument("--fonts-dir", metavar="DIR", help="extra .ttf/.otf/.ttc fonts (a folder under the current one)")
-    g.add_argument("--font-size", type=float, metavar="PX", help="default: 5.5%% of the video height")
+    g.add_argument("--font-size", type=float, default=80.0, metavar="PX", help="default: 80")
     g.add_argument("--bold", action="store_true")
     g.add_argument("--italic", action="store_true")
     g.add_argument("--letter-spacing", type=float, default=0.0, metavar="PX")
     g.add_argument("--color", default="#FFFFFF", help="text color, #RRGGBB, #RRGGBBAA or a name")
     g.add_argument("--outline", type=float, metavar="PX", help="outline width (default: 7%% of the font size)")
-    g.add_argument("--outline-color", default="#000000")
+    g.add_argument("--outline-color", default="#9FCBE3")
     g.add_argument("--shadow", type=float, default=2.0, metavar="PX", help="shadow offset, 0 for none")
     g.add_argument("--shadow-color", default="#00000080", help="AA = opacity, so 80 is half transparent")
     g.add_argument("--box", action="store_true", help="opaque box behind the text instead of an outline")

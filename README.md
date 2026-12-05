@@ -27,7 +27,7 @@ podman run --rm -it --init -v "$PWD":/work --security-opt label=disable \
 注意几点：
 
 - 容器只看得到当前目录（挂载在 `/work`）。录播、`.lrc`、`.srt` 和字体目录都要放在当前目录下，路径里不能有 `../`。
-- 网易云 Cookie 是可选的，用 `-e LYRICBRIDGE_COOKIE_NETEASE` 传进去，见下文「网易云 Cookie」一节。
+- 网易云和 QQ 音乐免 Cookie 即可搜索，可选用 `-e LYRICBRIDGE_COOKIE_NETEASE` / `-e LYRICBRIDGE_COOKIE_QQ` 传入 Cookie，见下文「Cookie（可选）」一节。
 - 镜像里已经内置 INA、Demucs、Whisper 三个模型，运行时不会下载，也不会往宿主机写缓存。
 
 想省掉长长的 `podman run`，可以在 shell 里加一个 alias：
@@ -54,12 +54,13 @@ FFmpeg 先把音频转成 16 kHz 单声道，交给 [inaSpeechSegmenter](https:/
 INA 标出的 `music` 区间按下面的规则处理：
 
 1. **间隔不超过 4 秒的音乐段先拼成一段。**
-2. **间隔不超过 15 秒的段落归为同一首歌**（`--merge-gap 15`），所以歌中间的间奏和短暂停顿不会把歌切断。同一组里如果有好几段，会分别交给 Shazam 识别；相邻两段识别成不同的歌，就从中间的空隙切开；没识别出来的段并入前一首。
+2. **低音量 BGM 预过滤**：计算整场录播 16 kHz 音频的整体 RMS 响度，响度低于整体 0.60 倍的音乐段直接丢掉（`--min-loudness-ratio 0.60`，设为 `0` 关闭）。这样可以提前滤掉主播聊天时放的低音量背景音乐（即便带人声），同时保留较轻柔的正常演唱。
+3. **间隔不超过 15 秒的段落归为同一首歌**（`--merge-gap 15`），所以歌中间的间奏和短暂停顿不会把歌切断。同一组里如果有好几段，会分别交给 Shazam 识别；相邻两段识别成不同的歌，就从中间的空隙切开；没识别出来的段并入前一首。
 
    这个值不宜设得太大。主播用自己的声音唱时，Shazam 经常认不出来。如果歌与歌之间只聊了几十秒、间隔又小于 `--merge-gap`，这些认不出的歌就会和前一首粘在一起。实测一场 2 小时的直播设成 60 秒时，出现了 25 分钟的「一首歌」。
-3. 不足 60 秒的片段丢掉（`--min-duration 60`）。
-4. **背景音乐丢掉**：Shazam 认出了原录音，但网易云、LRCLIB、QQ 音乐都找不到带时间轴的歌词，这种片段通常是主播聊天时放的纯音乐 BGM，不输出。没识别出来的片段一律保留。如果唱的是一首查不到歌词的冷门歌，也会被这条规则去掉，这时加 `--keep-bgm` 保留它们。
-5. 每个片段前后各留 1.5 秒和 2 秒（`--pad-before 1.5 --pad-after 2`）。
+4. 不足 60 秒的片段丢掉（`--min-duration 60`）。
+5. **背景音乐丢掉**：Shazam 认出了原录音，但所有歌词平台（默认网易云、LRCLIB、QQ 音乐、酷狗、咪咕、酷我）都找不到带时间轴的歌词，这种片段通常是主播聊天时放的纯音乐 BGM，不输出。没识别出来的片段一律保留。如果唱的是一首查不到歌词的冷门歌，也会被这条规则去掉，这时加 `--keep-bgm` 保留它们。
+6. 每个片段前后各留 1.5 秒和 2 秒（`--pad-before 1.5 --pad-after 2`）。
 
 INA 的结果缓存在 `<输出目录>/.songcut/labels.json`，改了合并参数重跑时不用再推理。加 `--dry-run` 只列出音乐区段，不识别也不切片。
 
@@ -75,7 +76,7 @@ INA 的结果缓存在 `<输出目录>/.songcut/labels.json`，改了合并参�
 - 每个样本要发 3 次请求。为了避免被 Shazam 限流，请求之间至少间隔 6 秒，所以识别阶段比只用一种语言慢三倍左右。
 - 主播跟着伴奏唱时，识别结果可能是原曲，也可能是伴奏版（Instrumental）。
 
-### 3. 找歌词：网易云、LRCLIB、QQ 音乐
+### 3. 找歌词：网易云、LRCLIB、QQ 音乐、酷狗、咪咕、酷我
 
 Shazam 给出的**每一个名字**都会拿到**每一个平台**上查。比对候选结果时：
 
@@ -86,15 +87,17 @@ Shazam 给出的**每一个名字**都会拿到**每一个平台**上查。比�
 
 1. **判断歌曲的语言**：逐行看每份候选歌词，含假名的行算日语，含韩文的算韩语，含汉字的算中文，其余算英语（开头的「作词 :」之类署名行不计入）。多数候选是哪种语言，就认定这首歌是哪种语言。日文歌的罗马音版本、外语歌的中文翻译版只是少数，会被排除。
 2. **只保留这种语言的歌词**：中文歌用中文歌词，日文歌用日文歌词，英文歌用英文歌词。
-3. **在同语言的候选里挑一份**：歌名完全一致的优先（排除钢琴版、Live 版之类改编），其次按 `--sources` 的平台顺序（默认网易云 → LRCLIB → QQ 音乐），最后挑时长和切片最接近的。
+3. **在同语言的候选里挑一份**：歌名完全一致的优先（排除钢琴版、Live 版之类改编），其次按 `--sources` 的平台顺序（默认 `netease,lrclib,qq,kugou,migu,kuwo`，即网易云 → LRCLIB → QQ 音乐 → 酷狗 → 咪咕 → 酷我），最后挑时长和切片最接近的。
 
 切片的文件名和 `tracks.csv` 里的歌名，也用这首歌所属语言下 Shazam 给的名字。
 
-歌词通过 [LyricBridge](https://github.com/wang1zhen/lyricbridge) 按曲目 ID 从网易云和 QQ 音乐下载；[LRCLIB](https://lrclib.net) 直接返回歌词。
+歌词通过 [LyricBridge](https://github.com/wang1zhen/lyricbridge)（v0.2.1）从网易云、QQ 音乐、酷狗、咪咕、酷我下载；[LRCLIB](https://lrclib.net) 直接通过接口获取。
 
-> LyricBridge 的网易云搜索需要登录 Cookie。没有 Cookie 时，songcut 会改用网易云的公开搜索接口，一般也够用。有些歌（比如周杰伦的）因为版权原因，网易云登录后也搜不到。这时歌词通常会从 LRCLIB 或 QQ 音乐找到；也可以用 `songcut lyrics --netease-id` 直接指定曲目 ID。
+> LyricBridge v0.2+ 起，网易云和 QQ 音乐的搜索均已支持免 Cookie 使用；酷狗、咪咕、酷我和 LRCLIB 本身也不需要 Cookie。有些歌（比如周杰伦的）因版权原因在网易云搜不到时，通常可以从 LRCLIB、QQ 音乐、酷狗、咪咕或酷我找到；也可以用 `songcut lyrics --track SOURCE:ID` 或 `--url URL` 直接指定曲目。
 
-#### 网易云 Cookie
+#### Cookie（可选）
+
+不配 Cookie 也能正常搜索和下载歌词。如果需要更完整的访问或获取受限结果，可以按需传入 `LYRICBRIDGE_COOKIE_NETEASE` 或 `LYRICBRIDGE_COOKIE_QQ`：
 
 1. 在浏览器里登录 https://music.163.com 。
 2. 按 F12 打开开发者工具，进入 Application（Firefox 是「存储」），依次展开 Cookies → `https://music.163.com`，复制 `MUSIC_U` 的值。
@@ -106,7 +109,7 @@ LYRICBRIDGE_COOKIE_NETEASE="$(cat ~/.config/songcut/netease.cookie)" \
   ghcr.io/wang1zhen/songcut:cpu run live.flv --lyrics
 ```
 
-写 `MUSIC_U=...` 或者只写值都可以。QQ 音乐的搜索目前也要求登录，需要的话用 `LYRICBRIDGE_COOKIE_QQ` 传入 QQ 音乐的 Cookie；不传时会跳过 QQ 音乐。`MUSIC_U` 等于账号的登录凭证，在网页上退出登录就会失效。
+写 `MUSIC_U=...` 或者只写值都可以。QQ 音乐同理，通过 `-e LYRICBRIDGE_COOKIE_QQ` 传入即可；酷狗、咪咕、酷我和 LRCLIB 均无需 Cookie。`MUSIC_U` 等于账号的登录凭证，在网页上退出登录就会失效。
 
 ### 4. 自动打轴
 
@@ -174,12 +177,12 @@ live_songs/
 |---|---|---|
 | `--font` | 按歌词语言选 Noto Sans CJK JP / SC / KR | 字体名，`songcut fonts` 可以列出镜像里有哪些 |
 | `--fonts-dir DIR` | | 额外的 .ttf / .otf / .ttc 字体目录，必须在当前目录下 |
-| `--font-size PX` | 视频高度的 5.5%（1080p 时为 59） | |
+| `--font-size PX` | `80` | |
 | `--bold` `--italic` | 关 | |
 | `--letter-spacing PX` | 0 | |
 | `--color` | `#FFFFFF` | 颜色写法：`#RRGGBB`、`#RRGGBBAA`（AA 是不透明度，`FF` 为不透明）或颜色名 |
 | `--outline PX` | 字号的 7% | 描边宽度 |
-| `--outline-color` | `#000000` | |
+| `--outline-color` | `#9FCBE3` | |
 | `--shadow PX` | 2 | 阴影偏移，0 表示不要阴影 |
 | `--shadow-color` | `#00000080` | |
 | `--box` | 关 | 在文字后面画实心底框，代替描边 |
@@ -198,11 +201,13 @@ songcut burn live_songs/03_xxx.mp4 --box --box-color "#000000B0" --position top
 ### 修正单个切片 Fixing one clip
 
 ```sh
-songcut lyrics live_songs/03_unknown.mp4 --title 晴天 --artist 周杰伦   # 识别错了或没识别出来
-songcut lyrics live_songs/03_xxx.mp4 --netease-id 186016                # 指定网易云 ID（或 --qq-id）
-songcut lyrics live_songs/03_xxx.mp4 --lrc 晴天.lrc                     # 用自己准备的 .lrc
-songcut lyrics live_songs/03_xxx.mp4 --lyrics-offset 0.3 --burn         # 复用已有 .lrc，重新打轴，平移后烧录
-songcut burn   live_songs/03_xxx.mp4                                    # 手改 .srt 之后重新烧录
+songcut lyrics live_songs/03_unknown.mp4 --title 晴天 --artist 周杰伦              # 识别错了或没识别出来
+songcut lyrics live_songs/03_xxx.mp4 --netease-id 186016                           # 指定网易云 ID（或 --qq-id）
+songcut lyrics live_songs/03_xxx.mp4 --track kugou:HASH                            # 指定任意平台曲目（SOURCE:ID，如 kugou:... / migu:... / kuwo:...）
+songcut lyrics live_songs/03_xxx.mp4 --url "https://music.163.com/song?id=186016"  # 直接传歌曲链接（自动识别平台）
+songcut lyrics live_songs/03_xxx.mp4 --lrc 晴天.lrc                                # 用自己准备的 .lrc
+songcut lyrics live_songs/03_xxx.mp4 --lyrics-offset 0.3 --burn                    # 复用已有 .lrc，重新打轴，平移后烧录
+songcut burn   live_songs/03_xxx.mp4                                               # 手改 .srt 之后重新烧录
 ```
 
 `lyrics` 会重新打轴，并更新 `tracks.csv` 里对应的那一行。

@@ -182,6 +182,32 @@ def fine_offset(lines: list[tuple[float, str]], forced: list[tuple[float, float,
 # --- text anchors ----------------------------------------------------------------------------------
 
 _kakasi = None
+_KANA = re.compile(r"[\u3040-\u30ff]")
+_HANGUL = re.compile(r"[\uac00-\ud7af]")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
+
+
+def sung_text(text: str, language: str) -> str:
+    """Pick the single sung line from a possibly multiline (bilingual) lyric cue."""
+    if "\n" not in text:
+        return text
+    parts = [p.strip() for p in text.splitlines() if p.strip()]
+    if not parts:
+        return ""
+    if language == "ja":
+        match = next((p for p in parts if _KANA.search(p)), None)
+    elif language == "ko":
+        match = next((p for p in parts if _HANGUL.search(p)), None)
+    elif language == "zh":
+        match = next((p for p in parts if _HAN.search(p) and not _KANA.search(p) and not _HANGUL.search(p)), None)
+    elif language == "en":
+        match = next((p for p in parts
+                      if _ASCII_LETTER.search(p) and not (_KANA.search(p) or _HANGUL.search(p) or _HAN.search(p))),
+                     None)
+    else:
+        match = None
+    return match if match is not None else parts[0]
 
 
 def reading(text: str, language: str) -> str:
@@ -211,7 +237,7 @@ def find_anchors(lines: list[tuple[float, str]], hyps: list[Hyp], language: str,
     """For each lyric line, the (clip time, weight) where the transcription heard it."""
     from rapidfuzz import fuzz
 
-    readings = [reading(b, language) for _, b in lines]
+    readings = [reading(sung_text(b, language), language) for _, b in lines]
     counts: dict[str, int] = {}
     for r in readings:
         counts[r] = counts.get(r, 0) + 1
@@ -414,7 +440,7 @@ def align_clip(clip: Path, lrc_lines: list[tuple[float, str]], clip_duration: fl
         return AlignResult(coarse, lyrics_match=False, note="no lyric line falls inside the clip")
     inside = [sung[i] for i in keep]
     log(f"    forced alignment of {len(inside)} lines ...")
-    forced = force_align(vocals, [b for _, b in inside], language, p.whisper_model)
+    forced = force_align(vocals, [sung_text(b, language) for _, b in inside], language, p.whisper_model)
     # a missing segment counts as "far away" so the LRC/activity rules decide
     forced = [(fs, fe, pr) if np.isfinite(fs) else (-1e6, -1e6, 0.0) for fs, fe, pr in forced]
     offset = fine_offset(inside, forced, coarse)
@@ -446,7 +472,8 @@ def review_text(result: AlignResult, fmt) -> str:
     for ln in result.lines:
         mark = {"aligned": " ", "lrc": "~", "flagged": "!"}[ln.source]
         note = f"  ({ln.reason})" if ln.reason else ""
-        rows.append(f"{mark} {fmt(ln.start)} - {fmt(ln.end)}  {ln.text}{note}")
+        text = ln.text.replace("\n", " / ")
+        rows.append(f"{mark} {fmt(ln.start)} - {fmt(ln.end)}  {text}{note}")
     for s, e in result.unassigned:
         rows.append(f"? {fmt(s)} - {fmt(e)}  singing with no lyric line (extra repeat, ad-lib, or a different song?)")
     rows.append("")
