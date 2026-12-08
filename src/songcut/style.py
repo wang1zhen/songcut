@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .subtitles import split_inline_bilingual
+
 NAMED_COLORS = {
     "white": "#FFFFFF", "black": "#000000", "red": "#FF0000", "green": "#00FF00", "blue": "#0000FF",
     "yellow": "#FFFF00", "cyan": "#00FFFF", "magenta": "#FF00FF", "pink": "#FFC0CB", "orange": "#FFA500",
@@ -94,8 +96,11 @@ def to_ass(cues: list[tuple[float, float, str]], style: SubStyle, width: int, he
         f"Style: {','.join(fields)}\n\n"
         "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
-    events = "".join(f"Dialogue: 0,{_ass_time(s)},{_ass_time(e)},Default,,0,0,0,,{_ass_text(text)}\n"
-                     for s, e, text in cues)
+    texts = split_inline_bilingual([text for _, _, text in cues])
+    events = "".join(
+        f"Dialogue: 0,{_ass_time(s)},{_ass_time(e)},Default,,0,0,0,,{_ass_text(text)}\n"
+        for (s, e, _), text in zip(cues, texts, strict=True)
+    )
     return head + events
 
 

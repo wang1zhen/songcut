@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -229,6 +230,31 @@ def _row_for(clip: Path) -> tuple[list[Track], Track | None]:
     return rows, next((r for r in rows if r.file == clip.name), None)
 
 
+def _rename_clip(clip: Path, title: str, artist: str, row: Track | None) -> Path:
+    m = re.match(r"^(\d+)_", clip.stem)
+    prefix = m.group(0) if m else (f"{row.index:02d}_" if row else "")
+    label = f"{title}-{artist}" if artist else title
+    new_clip = clip.with_name(f"{prefix}{media.safe_name(label)}{clip.suffix}")
+    if new_clip == clip or new_clip.exists():
+        return clip
+    clip.rename(new_clip)
+    sidecars = [(clip.with_suffix(ext), new_clip.with_suffix(ext)) for ext in (".lrc", ".srt", ".ass", ".review.txt")]
+    sidecars.append((_burned_path(clip), _burned_path(new_clip)))
+    for src_sidecar, dst_sidecar in sidecars:
+        if src_sidecar.exists() and not dst_sidecar.exists():
+            src_sidecar.rename(dst_sidecar)
+    shazam_path = clip.parent / ".songcut" / "shazam.json"
+    if shazam_path.exists():
+        data = json.loads(shazam_path.read_text(encoding="utf-8"))
+        if clip.name in data:
+            data[new_clip.name] = data.pop(clip.name)
+            shazam_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    if row:
+        row.file = new_clip.name
+    log(f"Renamed {clip.name} -> {new_clip.name}")
+    return new_clip
+
+
 def cmd_lyrics(a: argparse.Namespace) -> int:
     from .lyrics import find_lyrics, lyric_language, lyricbridge_lrc
 
@@ -270,6 +296,8 @@ def cmd_lyrics(a: argparse.Namespace) -> int:
 
     if subtitles.timed_line_count(lrc) == 0:
         sys.exit("these lyrics have no timestamps")
+    if (a.title or a.artist) and title:
+        clip = _rename_clip(clip, title, artist, row)
     sub_style = style.from_args(a)
     srt, status, summary = _write_lyrics(clip, lrc, duration, offset, align=not a.no_align,
                                          whisper_model=a.whisper_model)

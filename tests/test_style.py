@@ -49,3 +49,15 @@ def test_box_style():
     ass = to_ass([], SubStyle(box=True, box_color="#00000099"), 1280, 720)
     style = next(line for line in ass.splitlines() if line.startswith("Style:")).split(",")
     assert style[15] == "3" and style[5] == "&H66000000"
+
+
+def test_to_ass_splits_inline_bilingual_cues():
+    cues = [
+        (1.0, 2.0, "風に乗って聞こえる 『随风传来』"),
+        (2.0, 3.0, "西日に染まる部屋は 『夕阳尽染的房间』"),
+        (3.0, 4.0, "乾いたオレンジの色 『泛着枯黄的橙色』"),
+    ]
+    ass = to_ass(cues, SubStyle(), 1920, 1080, "ja")
+    assert "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,風に乗って聞こえる\\N随风传来" in ass
+    assert "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,西日に染まる部屋は\\N夕阳尽染的房间" in ass
+    assert "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,乾いたオレンジの色\\N泛着枯黄的橙色" in ass

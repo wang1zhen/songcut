@@ -333,3 +333,92 @@ def test_cmd_lyrics_track_url_and_language_update(monkeypatch, tmp_path):
         args = cli.build_parser().parse_args(["lyrics", str(clip), "--track", bad, "--no-align"])
         with pytest.raises(SystemExit, match="invalid --track"):
             cli.cmd_lyrics(args)
+
+
+def test_cmd_lyrics_renames_clip_sidecars_and_tracks(monkeypatch, tmp_path):
+    from songcut import media, tracks
+
+    clip = tmp_path / "06_unknown.mp4"
+    clip.write_bytes(b"video")
+    old_lrc = clip.with_suffix(".lrc")
+    old_lrc.write_text("[00:01.00]old\n", encoding="utf-8")
+    old_burned = tmp_path / "06_unknown_burned.mp4"
+    old_burned.write_bytes(b"burned")
+    shazam_dir = tmp_path / ".songcut"
+    shazam_dir.mkdir()
+    shazam_path = shazam_dir / "shazam.json"
+    shazam_path.write_text(json.dumps({clip.name: {"names": []}}), encoding="utf-8")
+    tracks.write(tmp_path / tracks.FILENAME, [tracks.Track(6, clip.name, 0.0, 100.0, 100.0, "", "")])
+
+    found = lyrics.Found(
+        "netease", "42", "White Album live at campus fes", ["小木曽 雪菜"], SAMPLE_LRC, "zh", True, 100.0
+    )
+    monkeypatch.setattr(media, "probe", lambda p: (100.0, True))
+    monkeypatch.setattr(lyrics, "find_lyrics", lambda names, dur, srcs, log=None: found)
+
+    args = cli.build_parser().parse_args([
+        "lyrics", str(clip),
+        "--title", "White Album live at campus fes",
+        "--artist", "小木曽 雪菜",
+        "--no-align",
+    ])
+    assert cli.cmd_lyrics(args) == 0
+
+    expected_stem = "06_White Album live at campus fes-小木曽 雪菜"
+    new_clip = tmp_path / f"{expected_stem}.mp4"
+    assert new_clip.exists() and not clip.exists()
+    assert new_clip.read_bytes() == b"video"
+    assert (tmp_path / f"{expected_stem}.lrc").exists() and not old_lrc.exists()
+    assert (tmp_path / f"{expected_stem}.srt").exists()
+    assert (tmp_path / f"{expected_stem}_burned.mp4").read_bytes() == b"burned" and not old_burned.exists()
+
+    shazam_data = json.loads(shazam_path.read_text(encoding="utf-8"))
+    assert new_clip.name in shazam_data and clip.name not in shazam_data
+
+    row = tracks.read(tmp_path / tracks.FILENAME)[0]
+    assert row.file == new_clip.name
+    assert row.title == "White Album live at campus fes"
+    assert row.artist == "小木曽 雪菜"
+
+
+def test_cmd_lyrics_without_title_or_artist_does_not_rename(monkeypatch, tmp_path):
+    from songcut import media, tracks
+
+    clip = tmp_path / "06_unknown.mp4"
+    clip.write_bytes(b"video")
+    tracks.write(tmp_path / tracks.FILENAME, [tracks.Track(6, clip.name, 0.0, 100.0, 100.0, "晴天", "周杰伦")])
+
+    monkeypatch.setattr(media, "probe", lambda p: (100.0, True))
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda provider, tid: SAMPLE_LRC)
+
+    args = cli.build_parser().parse_args(["lyrics", str(clip), "--netease-id", "186016", "--no-align"])
+    assert cli.cmd_lyrics(args) == 0
+
+    assert clip.exists()
+    assert not (tmp_path / "06_晴天-周杰伦.mp4").exists()
+    assert clip.with_suffix(".lrc").exists() and clip.with_suffix(".srt").exists()
+    assert tracks.read(tmp_path / tracks.FILENAME)[0].file == clip.name
+
+
+def test_cmd_lyrics_skips_rename_when_target_exists(monkeypatch, tmp_path):
+    from songcut import media, tracks
+
+    clip = tmp_path / "06_unknown.mp4"
+    clip.write_bytes(b"new-video")
+    existing_target = tmp_path / "06_晴天-周杰伦.mp4"
+    existing_target.write_bytes(b"keep-me")
+    tracks.write(tmp_path / tracks.FILENAME, [tracks.Track(6, clip.name, 0.0, 100.0, 100.0, "", "")])
+
+    monkeypatch.setattr(media, "probe", lambda p: (100.0, True))
+    monkeypatch.setattr(lyrics, "lyricbridge_lrc", lambda provider, tid: SAMPLE_LRC)
+
+    args = cli.build_parser().parse_args([
+        "lyrics", str(clip), "--title", "晴天", "--artist", "周杰伦", "--netease-id", "186016", "--no-align",
+    ])
+    assert cli.cmd_lyrics(args) == 0
+
+    assert clip.exists() and clip.read_bytes() == b"new-video"
+    assert existing_target.read_bytes() == b"keep-me"
+    assert clip.with_suffix(".lrc").exists() and clip.with_suffix(".srt").exists()
+    row = tracks.read(tmp_path / tracks.FILENAME)[0]
+    assert row.file == clip.name and row.title == "晴天" and row.artist == "周杰伦"

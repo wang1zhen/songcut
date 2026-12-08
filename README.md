@@ -210,7 +210,7 @@ songcut lyrics live_songs/03_xxx.mp4 --lyrics-offset 0.3 --burn                 
 songcut burn   live_songs/03_xxx.mp4                                               # 手改 .srt 之后重新烧录
 ```
 
-`lyrics` 会重新打轴，并更新 `tracks.csv` 里对应的那一行。
+`lyrics` 会重新打轴，并更新 `tracks.csv` 里对应的那一行。传入 `--title` / `--artist` 时，还会自动重命名切片、已有的伴随文件（`.lrc` / `.srt` / `.ass` / `.review.txt` / `_burned.mp4`）以及 `tracks.csv` 中的文件名。
 
 ## 镜像 Images
 

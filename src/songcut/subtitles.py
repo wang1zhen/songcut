@@ -14,9 +14,50 @@ _TAG = re.compile(r"^\[([a-zA-Z#]+):(.*)\]\s*$")
 _WORD_TIME = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
 # "作词 : 周杰伦", "Composer：xxx" ... credit lines at the start of NetEase lyrics
 _CREDIT = re.compile(r"^\s*[^\s:：]{1,12}(?:\s+[^\s:：]{1,12})?\s*[:：]\s*\S")
+_INLINE_BRACKET = re.compile(r"^(.+?)\s+(?:『([^『』]+)』|「([^「」]+)」|【([^【】]+)】)\s*$")
+_INLINE_SLASH = re.compile(r"^(.+?)\s+/\s+(.+?)\s*$")
+_NON_ZH_SUNG = re.compile(r"[\u3040-\u30ff\uac00-\ud7afA-Za-z]")
+_KANA_OR_HANGUL = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
 
 Line = tuple[float, str]
 Cue = tuple[float, float, str]
+
+
+def _match_inline_bilingual(text: str) -> tuple[str, str] | None:
+    if "\n" in text:
+        return None
+    m = _INLINE_BRACKET.match(text)
+    if m:
+        head = m.group(1).strip()
+        tail = (m.group(2) or m.group(3) or m.group(4)).strip()
+    else:
+        m = _INLINE_SLASH.match(text)
+        if not m:
+            return None
+        head = m.group(1).strip()
+        tail = m.group(2).strip()
+    if not head or not _NON_ZH_SUNG.search(head):
+        return None
+    if not _HAN.search(tail) or _KANA_OR_HANGUL.search(tail):
+        return None
+    return head, tail
+
+
+def split_inline_bilingual(texts: list[str]) -> list[str]:
+    """Split inline bilingual lines (e.g. '風に乗って聞こえる 『随风传来』') into two rows.
+
+    Only triggers at song level when at least min(3, non_empty_count) and >=30% of
+    non-empty single-line entries match, avoiding false positives on incidental quotes.
+    """
+    non_empty_single = sum(1 for t in texts if t.strip() and "\n" not in t)
+    if non_empty_single == 0:
+        return list(texts)
+    parsed = [_match_inline_bilingual(t) for t in texts]
+    match_count = sum(1 for p in parsed if p is not None)
+    if match_count < min(3, non_empty_single) or match_count / non_empty_single < 0.3:
+        return list(texts)
+    return [f"{p[0]}\n{p[1]}" if p is not None else t for t, p in zip(texts, parsed, strict=True)]
 
 
 def _seconds(m: str, s: str) -> float:
@@ -59,11 +100,21 @@ def parse_lrc(text: str, drop_credits: bool = True) -> list[Line]:
             if b and b not in parts:
                 parts.append(b)
             i += 1
+        if (
+            len(parts) == 2
+            and _HAN.search(parts[0])
+            and not _KANA_OR_HANGUL.search(parts[0])
+            and _KANA_OR_HANGUL.search(parts[1])
+        ):
+            parts[0], parts[1] = parts[1], parts[0]
         merged.append((t0, "\n".join(parts)))
     lines = merged
     if drop_credits:
         while lines and (not lines[0][1] or all(_CREDIT.match(p) for p in lines[0][1].splitlines() if p)):
             lines.pop(0)
+    if lines:
+        bodies = split_inline_bilingual([body for _, body in lines])
+        lines = [(t, body) for (t, _), body in zip(lines, bodies, strict=True)]
     return lines
 
 
